@@ -21,4 +21,5 @@ python3 tools/brain.py doctor      check the whole setup, with the fix for each 
 python3 tools/brain.py sessions    write wiki/sessions.md
 python3 tools/brain.py products    write wiki/products.md (which release of each product is installed)
 python3 tools/brain.py server      write wiki/server.md (what runs here)
+python3 tools/brain.py plans       write wiki/plans.md (open plans; --close PATH finishes one)
 ```

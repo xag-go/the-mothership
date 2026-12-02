@@ -2,6 +2,26 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.0 - 2026-12-02
+Every piece of work has one plan, and its state is visible and kept current.
+- New `templates/plan.md`: frontmatter (status todo|doing|waiting|done|dropped, owner, project, started, updated,
+  done_when), a `## NOW` block (Done / In progress / Next / Left / Needs the owner), `## Steps`, `## Log`.
+- `brain.py plans` writes `wiki/plans.md` (generated): open plans from `plans/*.md` and `projects/<p>/PLAN.md`
+  (else PROGRESS.md) with status, owner, Left count and Needs, then counts of done. `--print` prints it.
+- `brain.py plans --close PATH` refuses while the NOW "Left" line lists items; else marks the plan done and moves
+  `plans/X.md` to `plans/done/`.
+- Doctor: plans with no status, `doing` plans not updated for 7 days, `done` plans with Left items, done plans still
+  at the top of `plans/`, a `hot.md` over 15 lines, active code projects with no plan, unknown top folders.
+- `brain.py plan-gate`: a Claude Code PreToolUse hook command that denies Write/Edit in `projects/<p>/` while `<p>`
+  has no PLAN.md or PROGRESS.md. Silent in every other case, including bad input.
+- MCP server: new read-only tools `now` (hot.md), `me` (wiki/me pages) and `plans` (the register, built live).
+
+## v1.7.9 - 2026-11-17
+Three small fixes from live use.
+- Doctor's vault scan skips installed team release copies (`team/release`), so they are not reported as vault candidates.
+- Sessions: a Codex session whose prompt is the harness boilerplate gets the task text as its title.
+- Sessions: a reviewer prompt gets the title "role · task #N title".
+
 ## v1.7.8 - 2026-11-15
 Two live bugs after 1.7.7: a pin lost its guard after an update, and a tool's runtime file was reported as a secret.
 - The ~/.claude link for Claude Code is kept on purpose. The Claude desktop app's SSH remote uploads its server binary

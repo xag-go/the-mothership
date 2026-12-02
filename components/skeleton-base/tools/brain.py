@@ -16,6 +16,12 @@ Daily use (run inside a base, or pass --root DIR)
   done RAW PAGE...             record that RAW was ingested into PAGE(s)
   sessions                     write wiki/sessions.md: one line per agent session (watch does it daily): Claude
                                Code, Codex (start time from its file name), Hermes (its state.db)
+  plans [--print] | --close PATH
+                               write wiki/plans.md: every open plan (plans/*.md, projects/*/PLAN.md) with status,
+                               owner, Left count, Needs; --close PATH refuses while its NOW "Left" lists items,
+                               else marks it done and moves it to plans/done/
+  plan-gate                    Claude Code PreToolUse hook: reads the hook JSON on stdin, denies a file write inside
+                               projects/<p>/ when <p> has no PLAN.md or PROGRESS.md; silent otherwise
   products                     write wiki/products.md: each product, the release installed here, its source commit,
                                where it lives (watch keeps it current)
   server                       write wiki/server.md, "what runs here": user services and timers (state, what each
@@ -192,7 +198,7 @@ import time
 import urllib.parse
 
 VERSION = "1"
-RELEASE = "1.7.8"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.0"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -224,7 +230,7 @@ FILES = ["README.md", "SECURITY.md", "hot.md", "wiki/index.md", "wiki/log.md", "
          "agents/assistant.md", "agents/twin.md", "progress/agents.log",
          "maps/README.md", "maps/start-here.canvas",
          "templates/person.md", "templates/client.md", "templates/project.md", "templates/decision.md",
-         "templates/daily.md", "templates/source.md", "templates/card.md",
+         "templates/daily.md", "templates/source.md", "templates/card.md", "templates/plan.md",
          "skills/base-ingest/SKILL.md", "skills/base-lint/SKILL.md", "tools/brain.py", ".stignore",
          "engines/README.md", "projects/README.md"]
 
@@ -1640,12 +1646,26 @@ def brief(root, full=True):
     return 0
 
 
+def search_db_writable(root):
+    """True when .brain/search.db can be created or updated (a missing .brain is created in the base)."""
+    brain = root / ".brain"
+    if not brain.exists():
+        return os.access(root, os.W_OK | os.X_OK)
+    if not os.access(brain, os.W_OK | os.X_OK):
+        return False
+    db = brain / "search.db"
+    return not db.exists() or os.access(db, os.W_OK)
+
+
 def search(root, query):
     if not query.strip():
         print("usage: search QUERY"); return 1
     db = root / ".brain" / "search.db"
-    db.parent.mkdir(exist_ok=True)
-    rows, n = search_rows(root, query, 20, db)
+    if search_db_writable(root):
+        db.parent.mkdir(exist_ok=True)
+        rows, n = search_rows(root, query, 20, db)
+    else:                                   # read-only base or .brain: search in memory, write nothing
+        rows, n = search_rows(root, query, 20, None)
     for path, snip in rows:
         print(f"{path}: {snip}")
     print(f"search: {len(rows)} hit(s) in {n} files", file=sys.stderr)
@@ -4626,6 +4646,62 @@ def toml_table_undo(text, e):
 YAML_TOP = r"^{}[ \t]*:"
 
 
+def yaml_scalar(s):
+    """One YAML scalar: surrounding quotes removed, a trailing `# comment` dropped."""
+    s = s.strip()
+    if s[:1] in ("'", '"'):
+        end = s.find(s[0], 1)
+        return s[1:end] if end > 0 else s[1:]
+    m = re.search(r"\s#", s)
+    return (s[:m.start()] if m else s).strip()
+
+
+def yaml_block_list(text, parent, key):
+    """The items of `key:` under the top-level `parent:` in a YAML text: a block list (`- item`), a flow list
+    (`[a, b]`) or one scalar. Trailing comments and quotes removed. None when the key is absent or commented out,
+    [] when it is empty. A small line reader for this one lookup (no PyYAML)."""
+    lines = (text or "").split("\n")
+
+    def live(l):
+        return bool(l.strip()) and not l.strip().startswith("#")
+
+    def ind(l):
+        return len(l) - len(l.lstrip(" "))
+
+    top = next((n for n, l in enumerate(lines) if re.match(r"%s:[ \t]*(#.*)?$" % re.escape(parent), l)), None)
+    if top is None:
+        return None
+    body = []
+    for l in lines[top + 1:]:
+        if live(l) and ind(l) == 0:
+            break
+        body.append(l)
+    kids = [l for l in body if live(l)]
+    if not kids:
+        return None
+    ci = min(ind(l) for l in kids)
+    k = next((n for n, l in enumerate(body)
+              if live(l) and ind(l) == ci and re.match(r"%s:" % re.escape(key), l.strip())), None)
+    if k is None:
+        return None
+    rest = yaml_scalar(body[k].strip()[len(key) + 1:])
+    if rest.startswith("["):
+        return [v for v in (yaml_scalar(x) for x in rest.strip("[]").split(",")) if v]
+    if rest:
+        return [rest]
+    items = []
+    for l in body[k + 1:]:
+        if not live(l):
+            continue
+        s = l.strip()
+        if not (s.startswith("-") and ind(l) >= ci):
+            break
+        v = yaml_scalar(s[1:])
+        if v:
+            items.append(v)
+    return items
+
+
 def yaml_apply(text, key, line):
     """Minimal-safe YAML edit: one line (`name: {flow map}` or `- item`) added as the first child of the
     top-level block `key:` (created at the end when missing). Refused (note) for anything else: a flow value
@@ -4838,7 +4914,9 @@ TOOLS = {t["key"]: t for t in (
          mcp="`mcp_servers` in `~/.hermes/config.yaml`",
          memory="`memories/*.md`, `memory_store.db` facts, the same in every profile",
          skills_note="reads `~/.agents/skills` only when it is in `skills.external_dirs`; the base's skills go "
-                     "to `$HERMES_HOME/skills/skeleton-base/` (its own skills folder, by category)",
+                     "to `$HERMES_HOME/skills/skeleton-base/` (its own skills folder, by category), unless "
+                     "`skills.external_dirs` lists the base's `skills/` folder: then Hermes reads them there and only "
+                     "`base-home` is installed in its folder",
          skills_home=".hermes/skills/skeleton-base",
          src="hermes-agent source (agent/prompt_builder.py, hermes_cli/config_defaults.py)"),
     dict(key=".config/crush", name="Crush", bins=("crush",),
@@ -5147,7 +5225,10 @@ class Connector:
                     files.setdefault(r, []).append(e)
         for r, edits in files.items():
             self.apply_edits(rec, r, edits)
-        self.install_skills(rec, [r for r in self.skill_roots(found) if not skip(r)])
+        roots = [r for r in self.skill_roots(found) if not skip(r)]
+        shared = {self.L(TOOLS[".hermes"]["skills_home"])} if ".hermes" in found and self.hermes_reads_base_skills() \
+            else set()
+        self.install_skills(rec, roots, shared)
         for key in found:
             self.tools[key] = self.tool_state(key, wrote, via, rec)
         if unknown:                                       # zero-touch: a dir that looks like an AI tool
@@ -5725,12 +5806,29 @@ class Connector:
                 roots.append(self.L(h))
         return list(dict.fromkeys(roots))
 
-    def skill_texts(self, root=SKILLS_DIR):
+    def hermes_reads_base_skills(self):
+        """True when Hermes's config.yaml lists the base's skills/ folder under skills.external_dirs (`~` is the home;
+        a relative entry is read from the config's folder). Hermes then reads the base's skills there, so connect
+        puts no copy in its skills folder; base-home is not in skills/ and is still installed."""
+        cfg = self.home / self.L(".hermes/config.yaml")
+        mine = os.path.realpath(self.base / "skills")
+        for v in yaml_block_list(read(cfg), "skills", "external_dirs") or []:
+            if v == "~" or v.startswith("~/"):
+                v = str(self.home) + v[1:]
+            if not os.path.isabs(v):
+                v = os.path.join(os.path.dirname(str(cfg)), v)
+            if os.path.realpath(v) == mine:
+                return True
+        return False
+
+    def skill_texts(self, root=SKILLS_DIR, base=True):
+        """The files for one skills folder: the base's skills (each SKILL.md with a connect note) and base-home.
+        base=False gives base-home only (the tool reads the base's skills/ itself)."""
         out = {}
         b = str(self.base)
         note = (f"\n> Installed by Skeleton Base `connect` for the base at `{b}`: run its commands there "
                 f"(`cd {shq(b)}` first, or use `python3 {shq(b + '/tools/brain.py')}`).\n")
-        for sk in sorted((self.base / "skills").glob("*/SKILL.md")):
+        for sk in sorted((self.base / "skills").glob("*/SKILL.md")) if base else []:
             for f in sorted(sk.parent.rglob("*")):
                 if not f.is_file():
                     continue
@@ -5903,16 +6001,33 @@ class Connector:
                                   + b + ". ")
         return r.endswith("/SKILL.md") and f"> Installed by Skeleton Base `connect` for the base at `{b}`" in cur
 
-    def install_skills(self, rec, roots):
+    def linked_skill(self, r):
+        """True when a folder on the way to HOME/r is a link into the base's own skills/ (one shared copy, linked into
+        each tool): connect never writes, records or removes through it; the base's file IS the skill there."""
+        shared, p = self.base / "skills", (self.home / r).parent
+        while p != self.home and p != p.parent:
+            if p.is_symlink() and in_dir(p, shared):
+                return True
+            p = p.parent
+        return False
+
+    def install_skills(self, rec, roots, shared=()):
+        """shared: skills folders whose tool reads the base's skills/ itself (external_dirs): base-home only there.
+        A copy connect put there before is archived by the 'gone' step below."""
         if SKILLS_DIR in roots:
             self.link_skills(rec)
         store = rec.setdefault("skills", {})
-        texts = {r: t for root in roots for r, t in self.skill_texts(root).items()}
-        for r in [r for r in store if r not in texts]:     # a place no tool needs now: our copy goes (archived)
+        texts = {r: t for root in roots for r, t in self.skill_texts(root, base=root not in shared).items()}
+        if any(root in shared for root in roots):
+            self.log.append("Hermes reads the base's skills from its skills.external_dirs: only base-home is "
+                            "installed in its skills folder")
+        for r in [r for r in store if r not in texts or self.linked_skill(r)]:   # gone, or now a shared link
             self.drop_skill(store, r)
         if SKILLS_DIR not in roots:
             self.retire_skills_link(rec)
         for r, text in texts.items():
+            if self.linked_skill(r):
+                continue                                     # a link to the base's own copy: nothing to install
             cur, t = read(self.home / r), store.get(r)
             ours = cur is not None and self.skill_ours(r, cur, text, t)
             if t is None and cur is not None and not ours:
@@ -5933,6 +6048,8 @@ class Connector:
     def drop_skill(self, store, r):
         """Our copy at R goes (archived first; the file it replaced comes back); a copy you changed stays."""
         t, p = store.pop(r), self.home / r
+        if self.linked_skill(r):
+            return                                           # never delete through a link into the base's skills/
         cur = read(p) if p.is_file() and not p.is_symlink() else None
         if cur is None:
             return
@@ -7177,6 +7294,29 @@ def _session_text(content):
     return next((x for x in parts if x and x.strip() and not SESSION_NOISE.match(x)), "")
 
 
+HARNESS_LINE = re.compile(r"\A\s*Role:|\brun by the harness\b")   # Codex: the harness's own prompt lines (1.7.8)
+
+
+def _task_title(txt):
+    """The task text of a user message that a harness prompt wrapped: the first line that is not harness boilerplate,
+    else "<role> card #N" when the prompt names both. Any other text is returned unchanged (1.7.8)."""
+    lines = [l.strip() for l in (txt or "").splitlines() if l.strip()]
+    if not any(HARNESS_LINE.search(l) for l in lines):
+        return txt
+    role = re.search(r"\bRole:\s*(.+?)\s*(?:,|\(|\brun by the harness\b|$)", txt, re.M)
+    role = role.group(1).strip(" .;:") if role else ""
+    task = re.search(r"^\s*Task:\s*(.+)$", txt, re.M)
+    if role and task:                       # real reviewer prompts: "Role: X, run by the harness" + "Task: #N title"
+        return f"{role} · task {task.group(1).strip()}"
+    rest = [l for l in lines if not HARNESS_LINE.search(l)]
+    if rest:
+        return " ".join(rest)
+    card = re.search(r"\bcard\s*#?\s*(\d+)", txt, re.I)
+    if role and card:
+        return f"{role} card #{card.group(1)}"
+    return txt
+
+
 def session_line(f, tool, home):
     """(title, cwd) of one transcript from its first lines only: a custom title, else the first user message. The
     transcript itself is never copied into the page (1.7.4)."""
@@ -7206,7 +7346,7 @@ def session_line(f, tool, home):
                     first = pl["message"]                 # Codex: the user's own words as an event
     except OSError:
         pass
-    text = title or first or "(no first message)"
+    text = title or _task_title(first) or "(no first message)"
     text = " ".join(redact(text).split())[:80]
     return text, (home_rel(pathlib.Path(cwd), home) if cwd else "")
 
@@ -7257,7 +7397,7 @@ def prune_preview_row(base, home=None):
 
 GENERATED_PAGES = ("wiki/memories.md", "wiki/sessions.md", "wiki/glossary.md", "wiki/dashboard.md",
                    "wiki/projects-by-status.base", "wiki/decisions-newest.base", "wiki/stale-pages.base",
-                   "wiki/products.md", "wiki/server.md", "wiki/how-this-base-works.md", "hot.md")   # last four: 1.7.7
+                   "wiki/products.md", "wiki/server.md", "wiki/how-this-base-works.md", "hot.md", "wiki/plans.md")   # last four: 1.7.7
 
 
 def generated_state(base):
@@ -7653,6 +7793,19 @@ class McpServer:
              "inputSchema": {**s(path={"type": "string"}), "required": ["path"]},
              "annotations": {"readOnlyHint": True}},
         ]
+        out += [
+            {"name": "now", "title": "What matters now",
+             "description": "The text of hot.md only (what matters now).", "inputSchema": s(),
+             "annotations": {"readOnlyHint": True}},
+            {"name": "me", "title": "About the owner",
+             "description": "Without arguments: the pages of wiki/me/. With `page`: that page's text.",
+             "inputSchema": s(page={"type": "string", "description": "page name, e.g. who-i-am"}),
+             "annotations": {"readOnlyHint": True}},
+            {"name": "plans", "title": "Plans register",
+             "description": "Every open plan of the base (plans/, projects/*/PLAN.md) with status, owner, Left "
+                            "count and Needs, built now.", "inputSchema": s(),
+             "annotations": {"readOnlyHint": True}},
+        ]
         if not self.read_only:
             out.append({"name": "save_note", "title": "Save a note to the inbox",
                         "description": "Save something durable you learned about the user (a fact, decision, "
@@ -7733,6 +7886,26 @@ class McpServer:
             rows.append(f"{r} | {page_title(t, fm, f.stem)}")
         more = f"\n... {len(rows) - lim} more (use folder)" if len(rows) > lim else ""
         return ("\n".join(rows[:lim]) + more) if rows else "no pages" + (f" in {folder}" if folder else "")
+
+    def t_now(self, a):
+        hot = self.base / "hot.md"
+        return self.text_of(hot) if hot.is_file() else "(no hot.md)"
+
+    def t_me(self, a):
+        d = self.base / "wiki" / "me"
+        page = a.get("page")
+        if page is None:
+            names = sorted(p.stem for p in d.glob("*.md")) if d.is_dir() else []
+            return "\n".join(f"- {n}" for n in names) or "(no pages in wiki/me/)"
+        if not isinstance(page, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}", page):
+            raise ToolError("page must be a page name of wiki/me/, e.g. who-i-am")
+        f = d / (page if page.endswith(".md") else page + ".md")
+        if not f.is_file() or f.is_symlink():
+            raise ToolError(f"no such page in wiki/me/: {page} (`me` without arguments lists them)")
+        return self.text_of(f)
+
+    def t_plans(self, a):
+        return plans_text(self.base)
 
     def t_read_page(self, a):
         f = self.safe(a.get("path"))
@@ -8939,7 +9112,14 @@ VAULT_SAFE_TOP = tuple(g.rstrip("/") for g in ENGINE_SAFE["*"] if g.endswith("/"
 VAULT_RUNTIME = ("remote/run",)             # 1.7.8: a tool's runtime folder, rewritten by its program on each run (Claude
                                             # Code's Remote Control daemon.token): never a vault candidate. Git and
                                             # Syncthing leave it out already (engine_rule denies it)
+VAULT_INSTALLED = ("team/release",)         # an installed, read-only release copy of the engineering team (its test
+                                            # fixtures hold fake keys): installed code like vendor/, never a vault candidate
 VAULT_SCAN = ("engines", "data")            # doctor: a real secret file here is an ERROR (it belongs in the vault)
+
+
+def vault_installed(rel):
+    """REL (a path below a tool folder, '/'-separated) is an installed team release copy (team/release/<sha>...)."""
+    return any(rel.startswith(g + "/") for g in VAULT_INSTALLED)   # only the <sha> folders below it
 
 
 def vault_runtime(rel):
@@ -9000,7 +9180,8 @@ def vault_secrets(d):
                         and not os.path.lexists(os.path.join(dp, x, ".git"))      # code checkouts are not logins
                         and not (dp == str(d) and (x in VAULT_SAFE_TOP or x in heavy))
                         and not (chrom and x in CHROMIUM_HEAVY)                   # a profile's caches, any depth
-                        and not vault_runtime(os.path.relpath(os.path.join(dp, x), d)))   # 1.7.8: runtime files
+                        and not vault_runtime(os.path.relpath(os.path.join(dp, x), d))   # 1.7.8: runtime files
+                        and not vault_installed(os.path.relpath(os.path.join(dp, x), d)))   # team release copies
         rel_parts = pathlib.Path(dp).relative_to(d).parts
         if vault_runtime("/".join(rel_parts)):
             continue
@@ -11919,6 +12100,7 @@ def doctor(base, strict=False):
     rows += dangling_rows(base, home)                  # 1.7.7: dead links inside engines/
     rows += doctor_pages(base)                         # 1.7.7: a root page that shadows a wiki page
     rows += doctor_layout(base, home)                  # 1.7.7: stale outside.json lines, empty layout folders
+    rows += doctor_plans(base)                         # 1.8.0: plans, hot.md size, projects with no plan, unknown folders
     rows.append(prune_preview_row(base, home))
     rows += vault_rows(base)
     rows += project_secret_rows(base)                  # 1.7.7: .env files and config backups in projects/, backups/
@@ -12218,10 +12400,11 @@ BLOCK_PAGES = {"wiki/how-this-base-works.md": (GUIDE_START, GUIDE_END), "hot.md"
 GUIDE_PAGES = (("dashboard", "goals, projects by status, decisions and what waits on you"),
                ("products", "which release of each product is installed here"),
                ("server", "what runs on this computer: services, timers, ports"),
+               ("plans", "every open plan, of the base and of each project, and what it still needs"),
                ("sessions", "one line per AI session"), ("memories", "what each AI tool remembers"),
                ("glossary", "the words used here"), ("secrets", "where each secret file is (never its contents)"),
                ("unsorted", "memories that no page fitted yet"))
-GUIDE_FOLDERS = (("plans", "plans and reviews"), ("research", "studies and collected material"),
+GUIDE_FOLDERS = (("plans", "plans for work on the base itself (finished ones in plans/done/)"), ("research", "studies and collected material"),
                  ("sources", "raw material saved for later"),
                  ("data", "heavy data: stays on this computer"), ("apps", "toolchains and programs"),
                  ("ops", "server scripts and service units"), ("runs", "output of runs"),
@@ -12768,6 +12951,259 @@ def hermes_sessions(home):
 
 
 # ---------------------------------------------------------------- main
+# -- plans (1.8.0): one plan per piece of work, its NOW block, the register wiki/plans.md, the close step, the gate
+PLANS_PAGE = "wiki/plans.md"
+PLAN_STATUSES = ("todo", "doing", "waiting", "done", "dropped")
+PLAN_NONE = {"", "none", "nothing", "-", "--", "n/a", "no"}
+PLAN_EDIT_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
+KNOWN_TOP = {"wiki", "raw", "board", "maps", "projects", "plans", "research", "engines", "agents", "skills",
+             "skills-off", "templates", "tools", "ops", "data", "backups", "progress"}
+NOW_LINE = re.compile(r"^\s*(?:[-*]\s*)?\**\s*(Done|In progress|Next|Left|Needs[^:*]*?)\s*\**\s*:\s*\**\s*(.*?)\s*$", re.I)
+
+
+def plan_files(base):
+    """[(path, kind)] kind: top (plans/*.md), done (plans/done/**), project (projects/<p>/PLAN.md or PROGRESS.md)."""
+    base, out = pathlib.Path(base), []
+    pl = base / "plans"
+    if pl.is_dir():
+        out += [(p, "top") for p in sorted(pl.glob("*.md")) if p.is_file() and p.name.lower() != "readme.md"]
+        if (pl / "done").is_dir():
+            out += [(p, "done") for p in sorted((pl / "done").rglob("*.md")) if p.is_file()
+                    and p.name.lower() != "readme.md"]
+    pr = base / "projects"
+    if pr.is_dir():
+        for d in sorted(pr.iterdir()):
+            if not d.is_dir() or d.name.startswith(".") or d.is_symlink():
+                continue
+            for n in ("PLAN.md", "PROGRESS.md"):
+                if (d / n).is_file():
+                    out.append((d / n, "project"))
+                    break
+    return out
+
+
+def plan_now(text):
+    """{'left': [items], 'needs': str} from the `## NOW` block (and a sub-bullet list under Left)."""
+    body, lines, inside, left, needs, in_left = text, [], False, [], "", False
+    for line in body.splitlines():
+        if re.match(r"^##\s+NOW\b", line, re.I):
+            inside = True; continue
+        if inside and re.match(r"^#{1,2}\s", line):
+            break
+        if not inside:
+            continue
+        m = NOW_LINE.match(line)
+        if m:
+            key, val = m.group(1).lower(), m.group(2).strip().rstrip(".").strip()
+            in_left = key == "left"
+            if in_left and val.lower() not in PLAN_NONE:
+                left += [x.strip() for x in val.split(";") if x.strip() and x.strip().lower() not in PLAN_NONE]
+            elif key.startswith("needs") and val.lower() not in PLAN_NONE:
+                needs = val
+        elif in_left and re.match(r"^\s+[-*]\s+\S", line):
+            left.append(line.strip()[2:].strip())
+        elif line.strip():
+            in_left = False
+    return {"left": left, "needs": needs}
+
+
+def plan_mtime(path):
+    """A plan with no `updated:` line: its file's change date (YYYY-MM-DD), so stale checks still work."""
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+    except OSError:
+        return "-"
+
+
+def plan_info(base, path, kind):
+    base, path = pathlib.Path(base), pathlib.Path(path)
+    t = read(path) or ""
+    fm = frontmatter(t) or {}
+    now = plan_now(t)
+    st = fm.get("status", "").strip().lower()
+    proj = fm.get("project", "") or (path.parent.name if kind == "project" else "")
+    return {"path": rel(path, base), "kind": kind, "status": st or "unknown", "owner": fm.get("owner", "") or "-",
+            "project": proj or "-", "updated": fm.get("updated", "") or plan_mtime(path), "left": now["left"],
+            "needs": now["needs"]}
+
+
+def plans_all(base):
+    return [plan_info(base, p, k) for p, k in plan_files(base)]
+
+
+def plan_is_done(p):
+    return p["kind"] == "done" or p["status"] in ("done", "dropped")
+
+
+def plans_text(base):
+    """The register as text: open plans one per line, then counts of the finished ones."""
+    plans = plans_all(base)
+    openp = [p for p in plans if not plan_is_done(p)]
+    donep = [p for p in plans if plan_is_done(p)]
+    out = ["---", "title: Plans", "sources: [brain.py plans: plans/, projects/*/PLAN.md, projects/*/PROGRESS.md]",
+           f"updated: {today()}", "scope: private", "---", "", "# Plans", "",
+           "Generated by `brain.py plans`: never edit by hand. One plan per piece of work; its `## NOW` block is "
+           "rewritten each step and `Left` is checked before a plan is closed (`brain.py plans --close PATH`).", "",
+           f"## Open ({len(openp)})", ""]
+    order = {s: i for i, s in enumerate(("doing", "waiting", "todo", "unknown"))}
+    for p in sorted(openp, key=lambda x: (order.get(x["status"], 9), x["path"])):
+        out.append(page_safe(f"- {p['path']} | {p['status']} | owner: {p['owner']} | project: {p['project']} | "
+                             f"updated: {p['updated']} | left: {len(p['left'])} | needs: {p['needs'] or '-'}"))
+    if not openp:
+        out.append("- no open plans")
+    nd = sum(1 for p in donep if p["status"] != "dropped")
+    out += ["", "## Done", "", f"- done: {nd}", f"- dropped: {len(donep) - nd}"]
+    return "\n".join(out) + "\n"
+
+
+def plans_write(base):
+    atomic_write(pathlib.Path(base) / PLANS_PAGE, plans_text(base))
+
+
+def fm_set(text, key, val):
+    """Set `key: val` in the frontmatter (add the key, or a whole frontmatter when there is none)."""
+    if not text.startswith("---\n") or text.find("\n---", 4) < 0:
+        return f"---\n{key}: {val}\n---\n\n" + text
+    end = text.find("\n---", 4)
+    head, rest = text[4:end], text[end:]
+    lines, hit = head.splitlines(), False
+    for i, l in enumerate(lines):
+        if re.match(rf"^{re.escape(key)}\s*:", l):
+            lines[i], hit = f"{key}: {val}", True
+    if not hit:
+        lines.append(f"{key}: {val}")
+    return "---\n" + "\n".join(lines) + rest
+
+
+def plans_close(base, arg):
+    """(exit code, message): refuse while Left lists items; else status done, updated today, move plans/X.md."""
+    base = pathlib.Path(base).resolve()
+    f = pathlib.Path(arg)
+    f = (f if f.is_absolute() else base / f).resolve()
+    if not f.is_file() or (f != base and base not in f.parents):
+        return 1, f"plans --close: no such plan file inside the base: {arg}"
+    t = read(f) or ""
+    left = plan_now(t)["left"]
+    if left:
+        return 1, (f"cannot close {rel(f, base)}: its NOW block still has {len(left)} item(s) under Left "
+                   f"({'; '.join(left)[:200]}). Finish them or empty the Left line, then run this again.")
+    t = fm_set(fm_set(t, "status", "done"), "updated", today())
+    dest = f
+    if f.parent == base / "plans":
+        dest = base / "plans" / "done" / f.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            return 1, f"cannot close {rel(f, base)}: plans/done/{f.name} exists already (rename one of them)"
+        atomic_write(dest, t)
+        f.unlink()
+    else:
+        atomic_write(f, t)
+    plans_write(base)
+    return 0, f"closed {rel(f, base)}" + (f" -> {rel(dest, base)}" if dest != f else "") + f"; wrote {PLANS_PAGE}"
+
+
+def doctor_plans(base):
+    """[(level, text)]: plan hygiene (unknown/stale/finished-but-open plans), a long hot.md, active code with no plan,
+    folders outside the kit's layout."""
+    base, rows = pathlib.Path(base).resolve(), []
+    for p in plans_all(base):
+        if p["kind"] != "done" and p["status"] == "unknown":
+            rows.append(("WARN", f"plan {p['path']} has no status: add `status: todo|doing|waiting|done|dropped` to "
+                                 "its frontmatter (template: templates/plan.md)"))
+        if p["status"] == "doing":
+            try:
+                age = (dt.date.fromisoformat(today()) - dt.date.fromisoformat(p["updated"])).days
+            except ValueError:
+                age = None
+            if age is None or age > 7:
+                rows.append(("WARN", f"plan {p['path']} is `doing` but "
+                                     + (f"was last updated {age} days ago" if age is not None else "has no updated date")
+                                     + ": rewrite its NOW block and set `updated:`, or set status waiting/done"))
+        if p["status"] == "done" and p["left"]:
+            rows.append(("WARN", f"plan {p['path']} is `done` but its NOW block still lists {len(p['left'])} item(s) "
+                                 "under Left: finish them, or set the status back to doing"))
+        if p["status"] in ("done", "dropped") and p["kind"] == "top":
+            rows.append(("INFO", f"plan {p['path']} is {p['status']} but still at the top of plans/: "
+                                 f"brain.py plans --close {p['path']}"))
+    hot = read(base / "hot.md")
+    if hot is not None:
+        n = sum(1 for l in hot.splitlines() if l.strip())
+        if n > 15:
+            rows.append(("WARN", f"hot.md has {n} non-empty lines (15 at most): move the old ones to the wiki "
+                                 "pages or the plans they belong to"))
+    pr = base / "projects"
+    if pr.is_dir():
+        now = time.time()
+        for d in sorted(pr.iterdir()):
+            if not d.is_dir() or d.name.startswith(".") or not (d / ".git").exists():
+                continue
+            if (d / "PLAN.md").is_file() or (d / "PROGRESS.md").is_file():
+                continue
+            ts = git_out("-C", str(d), "log", "-1", "--format=%ct")
+            if ts and ts.isdigit() and now - int(ts) <= 14 * 86400:
+                rows.append(("WARN", f"projects/{d.name} has commits in the last 14 days but no plan: create "
+                                     f"projects/{d.name}/PLAN.md from templates/plan.md"))
+    try:
+        tops = sorted(x for x in base.iterdir() if x.is_dir() and not x.name.startswith("."))
+    except OSError:
+        tops = []
+    for t in tops:
+        if t.name not in KNOWN_TOP:
+            rows.append(("INFO", f"unknown top folder {t.name}: move it into the layout "
+                                 "(see wiki/how-this-base-works.md)"))
+    return rows
+
+
+def plan_gate(base, raw):
+    """The deny JSON (a string) when a file tool writes inside a project that has no plan; else None. Never raises."""
+    try:
+        d = json.loads(raw)
+        if not isinstance(d, dict) or d.get("tool_name") not in PLAN_EDIT_TOOLS:
+            return None
+        ti = d.get("tool_input") or {}
+        fp = ti.get("file_path") or ti.get("notebook_path")
+        if not isinstance(fp, str) or not fp:
+            return None
+        base = pathlib.Path(base).resolve()
+        cwd = d.get("cwd") if isinstance(d.get("cwd"), str) and d.get("cwd") else str(base)
+        f = pathlib.Path(os.path.normpath(os.path.join(cwd, os.path.expanduser(fp))))
+        f = pathlib.Path(os.path.realpath(f))
+        parts = f.relative_to(base).parts
+        if not parts or parts[0] != "projects":
+            return None
+        if len(parts) >= 4 and parts[1] == ".worktrees":
+            proj = parts[2]
+        elif len(parts) >= 3 and not parts[1].startswith("."):
+            proj = parts[1]
+        else:
+            return None
+        pd = base / "projects" / proj
+        if (pd / "PLAN.md").is_file() or (pd / "PROGRESS.md").is_file():
+            return None
+        if f in (pd / "PLAN.md", pd / "PROGRESS.md"):
+            return None
+        reason = (f"No plan for project {proj}: create projects/{proj}/PLAN.md from templates/plan.md first "
+                  "(owner rule: every piece of work has one plan)")
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                  "permissionDecisionReason": reason}})
+    except Exception:
+        return None
+
+
+def plans_main(root, args):
+    if "--close" in args:
+        i = args.index("--close")
+        if i + 1 >= len(args):
+            print("usage: plans [--print] | plans --close PATH"); return 1
+        rc, msg = plans_close(root, args[i + 1])
+        print(msg); return rc
+    if "--print" in args:
+        print(plans_text(root), end=""); return 0
+    plans_write(root)
+    print(f"plans: wrote {PLANS_PAGE}")
+    return 0
+
+
 def main(argv):
     if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
         print(__doc__); return 0 if len(argv) >= 2 else 1
@@ -13032,7 +13468,21 @@ def main(argv):
                       "prune --merged|--gone [--dry-run]"); return 1
         print("\n".join(log) or "nothing to change")
         return 0
+    if cmd == "plan-gate":                               # a hook: never fails, never prints unless it denies
+        try:
+            if "--base" in args and args.index("--base") + 1 < len(args):
+                gb = args[args.index("--base") + 1]
+            else:
+                gb = root_of()
+            out = plan_gate(gb, sys.stdin.read())
+            if out:
+                print(out)
+        except Exception:
+            pass
+        return 0
     root = root_of()
+    if cmd == "plans":
+        return plans_main(root, args)
     if cmd == "status":
         return status(root)
     if cmd == "done":

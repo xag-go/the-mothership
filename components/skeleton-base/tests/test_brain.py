@@ -32,6 +32,27 @@ BASE_SLOTS = {"user": "wiki/me/", "now": "hot.md", "decisions": "wiki/decisions/
               "map": "wiki/index.md", "sources": "raw/"}
 
 
+def force_rmtree(path):
+    """Remove a test's temp tree even when it holds mode-0 guard dirs (~/.claude.json, ~/.codex guards): plain
+    shutil.rmtree(path, True) failed silently on them and left skb-test-* dirs in the /tmp tmpfs (2026-11-19)."""
+    path = str(path)
+    if not os.path.lexists(path):
+        return
+    if not os.path.islink(path):
+        os.chmod(path, 0o700)
+        for root, dirs, _ in os.walk(path):   # top-down: each dir is opened before the walk goes into it
+            for d in dirs:
+                full = os.path.join(root, d)
+                if not os.path.islink(full):
+                    try:
+                        os.chmod(full, 0o700)
+                    except OSError:
+                        pass
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.lexists(path):
+        print(f"force_rmtree: could not remove {path}", file=sys.stderr)
+
+
 _ISOLATED_HOME = tempfile.TemporaryDirectory(prefix="skb-home-")    # a test never sees the real home
 _FAKE_BIN = tempfile.TemporaryDirectory(prefix="skb-bin-")          # programs on PATH: only the ones a test makes
 
@@ -89,10 +110,22 @@ def all_hashes(d):
     return {h for h in tree(d, skip=()).values() if h != "dir"}
 
 
+class ForceRmtree(unittest.TestCase):
+    def test_removes_a_tree_with_mode_0_dirs(self):
+        t = pathlib.Path(tempfile.mkdtemp(prefix="skb-rm-"))
+        g = t / "home" / ".claude.json"
+        (g / "inner").mkdir(parents=True)
+        (g / "inner" / "f").write_text("x")
+        g.chmod(0)
+        (t / "home").chmod(0o500)
+        force_rmtree(t)
+        self.assertFalse(os.path.lexists(t))
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="skb-test-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(force_rmtree, self.tmp)
 
     def init(self, d, *extra):
         r = run(BRAIN, "init", d, "--frugal=no", *extra)
@@ -3093,7 +3126,7 @@ class McpTests(Base):
         s.send({"jsonrpc": "2.0", "method": "notifications/initialized"})          # no reply to a notification
         self.assertEqual(s.call("ping")["result"], {})
         tools = {t["name"]: t for t in s.call("tools/list")["result"]["tools"]}
-        self.assertEqual(sorted(tools), ["list_pages", "read_page", "recent", "save_note", "search"])
+        self.assertEqual(sorted(tools), ["list_pages", "me", "now", "plans", "read_page", "recent", "save_note", "search"])
         for t in tools.values():
             self.assertEqual(t["inputSchema"]["type"], "object")
         text, err = s.tool("search", query="zebra-project")
@@ -3446,7 +3479,7 @@ class LabRoutingTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="skb-route-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(force_rmtree, self.tmp)
         pages = {"projects/frugal-tool.md": ("Frugal Tool", ""), "projects/install-guide.md":
                  ("Install guide", "install order, setup"), "me/owner.md": ("Owner", "chkoun ana, t7ayed, mol dar"),
                  "concepts/memory-design.md": ("Memory design", "hindsight, dakira"),
@@ -5418,7 +5451,7 @@ class AdoptByLinkTests(ToolHome):
         if not shm.is_dir() or os.stat(shm).st_dev == os.stat(self.base).st_dev:
             self.skipTest("no second filesystem")
         h = pathlib.Path(tempfile.mkdtemp(prefix="skb-xfs-", dir=shm))
-        self.addCleanup(shutil.rmtree, h, True)
+        self.addCleanup(force_rmtree, h)
         a = self.app(home=h)
         before = ltree(a)
         r = self.hb("engine", "adopt", "claude-desktop", "--base", str(self.base), env={"HOME": str(h)})
@@ -5538,7 +5571,7 @@ class SkillsLinkTests(ToolHome):
         if not shm.is_dir() or os.stat(shm).st_dev == os.stat(self.base).st_dev:
             self.skipTest("no second filesystem")
         h = pathlib.Path(tempfile.mkdtemp(prefix="skb-xfs-", dir=shm))
-        self.addCleanup(shutil.rmtree, h, True)
+        self.addCleanup(force_rmtree, h)
         self.write(h, ".gemini/settings.json", "{}\n")
         self.write(h, ".agents/skills/mine/SKILL.md", "mine\n")
         r = self.hb("connect", env={"HOME": str(h)})
@@ -6081,6 +6114,72 @@ class SkillsPerToolTests(ToolHome):
         self.ok("connect")
         self.assertTrue((self.home / ".hermes/skills/skeleton-base/base-home/SKILL.md").is_file())
         self.assertFalse(os.path.lexists(self.home / ".agents/skills"))
+
+    def test_a_skill_linked_to_the_base_copy_is_never_written_or_removed(self):
+        """All skills in BASE/skills, each tool gets a link per skill: connect leaves the link and the base's files."""
+        self.bins("hermes")
+        self.write(self.home, ".hermes/config.yaml", "model: x\n")
+        sk = self.base / "skills/shared-one"
+        self.write(sk, "SKILL.md", "---\nname: shared-one\ndescription: x\n---\nbody\n")
+        self.write(sk, "references/a.md", "ref\n")
+        self.ok("connect")
+        dst = self.home / ".hermes/skills/skeleton-base/shared-one"
+        self.assertTrue((dst / "SKILL.md").is_file(), "a real copy first, as today")
+        shutil.rmtree(dst); dst.symlink_to(sk)                       # the owner links it to the one copy
+        r = self.ok("connect")
+        self.assertTrue(dst.is_symlink(), r.stdout)
+        self.assertEqual((sk / "SKILL.md").read_text(), "---\nname: shared-one\ndescription: x\n---\nbody\n")
+        self.assertNotIn("changed since connect", r.stdout)
+        k = json.loads((self.base / ".kits.json").read_text())["kits"]["base-folder"]["connect"]["skills"]
+        self.assertFalse([x for x in k if "/shared-one/" in x], "no record through a link")
+        os.unlink(self.bin / "hermes")                               # no tool needs the folder now
+        self.ok("connect")
+        self.assertTrue((sk / "references/a.md").is_file(), "never deleted through the link")
+        self.assertTrue((sk / "SKILL.md").is_file())
+
+
+class HermesExternalDirsTests(ToolHome):
+    """skills.external_dirs in Hermes's config.yaml lists the base's skills/: Hermes reads them there, so connect
+    installs only base-home in its skills folder and archives the copies it installed earlier."""
+
+    def hermes(self, cfg):
+        self.bins("hermes")
+        self.write(self.home, ".hermes/config.yaml", cfg)
+
+    def hermes_skills(self):
+        return sorted(p.name for p in (self.home / ".hermes/skills/skeleton-base").glob("*") if p.is_dir())
+
+    def test_external_dirs_lists_the_base_skills_only_base_home_is_installed(self):
+        self.hermes("model: x\n")
+        self.ok("connect")
+        self.assertIn("base-lint", self.hermes_skills(), "an earlier copy, as today")
+        self.hermes(f"model: x\nskills:\n  external_dirs:\n    - {self.base / 'skills'}  # the base\n")
+        r = self.ok("connect")
+        self.assertEqual(self.hermes_skills(), ["base-home"], r.stdout)
+        self.assertTrue((self.home / ".hermes/skills/skeleton-base/base-home/SKILL.md").is_file())
+        self.assertTrue((self.base / "skills/base-lint/SKILL.md").is_file(), "the base's own files stay")
+        self.assertTrue(list((self.base / ".brain/backups").rglob("base-lint/SKILL.md")), "archived first")
+
+    def test_not_listed_means_every_skill_is_installed_as_today(self):
+        self.hermes(f"model: x\nskills:\n  external_dirs:\n    - /somewhere/else\n")
+        self.ok("connect")
+        self.assertIn("base-lint", self.hermes_skills())
+        self.assertIn("base-home", self.hermes_skills())
+
+    def test_commented_out_external_dirs_is_not_listed(self):
+        self.hermes(f"model: x\nskills:\n  # external_dirs:\n  #   - {self.base / 'skills'}\n")
+        self.ok("connect")
+        self.assertIn("base-lint", self.hermes_skills())
+        self.assertIn("base-home", self.hermes_skills())
+
+    def test_yaml_block_list_reads_items_comments_and_quotes(self):
+        text = "model: x\nskills:\n  external_dirs:\n    - '~/a b'  # c\n    - \"/q\"\n  other: 1\n"
+        self.assertEqual(B.yaml_block_list(text, "skills", "external_dirs"), ["~/a b", "/q"])
+        self.assertEqual(B.yaml_block_list("skills:\n  external_dirs: [/a, '/b']\n", "skills", "external_dirs"),
+                         ["/a", "/b"])
+        self.assertEqual(B.yaml_block_list("skills:\n  external_dirs:\n", "skills", "external_dirs"), [])
+        self.assertIsNone(B.yaml_block_list("model: x\n", "skills", "external_dirs"))
+        self.assertIsNone(B.yaml_block_list("skills:\n  # external_dirs:\n  #   - /x\n", "skills", "external_dirs"))
 
 
 class PinTests(ToolHome):
@@ -6891,8 +6990,8 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.7.8")
-        self.assertIn("## v1.7.8", (REPO / "CHANGELOG.md").read_text())
+        self.assertEqual(B.RELEASE, "1.8.0")
+        self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
     # -- action 3
     def test_lint_and_doctor_flag_a_root_page_that_shadows_a_wiki_page(self):
@@ -7134,6 +7233,41 @@ class Release177Tests(unittest.TestCase):
         self.assertEqual(lines, sorted(lines, reverse=True), "newest first")
         B.build_index(self.base, quiet=True)
         self.assertEqual(self.lint_out()[0], 0, "a title never brings a link or a to-do marker into the page")
+
+    def test_codex_harness_boilerplate_gives_the_task_or_the_role_card_as_title(self):
+        msg = lambda text: json.dumps({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
+        boiler = ("Role: engineer\nThis session is run by the harness for card #12.\n"
+                  "Fix the login redirect loop in the settings page")
+        only = "Role: engineer run by the harness for card #12"
+        normal = "check the harness config before the release"
+        for name, text in (("task", boiler), ("card", only), ("plain", normal)):
+            f = self.home / ".codex" / "sessions" / "2026" / "11" / "06" / f"rollout-2026-11-06-{name}.jsonl"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("\n".join([
+                json.dumps({"type": "session_meta", "payload": {"cwd": str(self.home / "code")}}), msg(text)]) + "\n")
+        n = B.sessions_index(self.base, self.home)
+        page = (self.base / B.SESSIONS_PAGE).read_text()
+        self.assertEqual(n, 3)
+        self.assertIn("| codex | Fix the login redirect loop in the settings page | ~/code |", page)
+        self.assertIn("| codex | engineer card #12 | ~/code |", page)
+        self.assertIn("| codex | check the harness config before the release | ~/code |", page)
+        self.assertNotIn("run by the harness", page)
+        self.assertNotIn("Role: engineer", page)
+
+    def test_codex_reviewer_prompt_with_role_line_and_task_line_gets_role_and_task_title(self):
+        msg = lambda text: json.dumps({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
+        text = ("Role: independent reviewer, run by the harness (executors/run-codex.sh)\n"
+                "Task: #7 Add the sample export check\n\n## Issue body\n## What\nSome body text here.")
+        f = self.home / ".codex" / "sessions" / "2026" / "11" / "06" / "rollout-2026-11-06-review.jsonl"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("\n".join([
+            json.dumps({"type": "session_meta", "payload": {"cwd": str(self.home / "code")}}), msg(text)]) + "\n")
+        B.sessions_index(self.base, self.home)
+        page = (self.base / B.SESSIONS_PAGE).read_text()
+        self.assertIn("| codex | independent reviewer · task #7 Add the sample export check | ~/code |", page)
+        self.assertNotIn("run by the harness", page)
 
     # -- action 13
     def test_memories_page_lists_a_memory_kept_in_two_claude_folders_once(self):
@@ -7462,8 +7596,283 @@ class PinSurvivesTests(ToolHome):
         self.assertTrue((self.cl / "remote/run/abc123/daemon.token").is_file(), r.stdout + r.stderr)
         self.assertFalse((self.cl / "remote/run/abc123/daemon.token").is_symlink())
 
+    def test_installed_team_release_copies_are_not_vault_candidates(self):
+        w = self.base / "engines/claude-worker"
+        self.write(w, "CLAUDE.md", "x\n")
+        self.write(w, "team/release/abc123/stack-packs/fixtures/app/.env.local", "KEY=fake\n")
+        self.write(w, "team/release/abc123/.env.production", "KEY=fake\n")
+        self.write(w, "team/release/abc123.json", "{}\n")
+        self.write(w, ".env", "KEY=real\n")
+        self.write(w, "team/release/.env", "KEY=real\n")
+        self.write(w, "team/release-notes/.env", "KEY=real\n")
+        self.write(w, "team/config/.env", "KEY=real\n")
+        out = self.hb("doctor", "--base", str(self.base), env={"CLAUDE_CONFIG_DIR": str(self.cl)}).stdout
+        self.assertNotIn("team/release/abc123", out)
+        self.assertIn("not in the vault: engines/claude-worker/team/release/.env", out)
+        self.assertIn("not in the vault: engines/claude-worker/team/release-notes/.env", out)
+        self.assertIn("secret file in the base, not in the vault: engines/claude-worker/.env", out)
+        self.assertIn("secret file in the base, not in the vault: engines/claude-worker/team/config/.env", out)
+
     def test_runtime_folder_stays_out_of_git_and_sync(self):
         r = run("-c", "import importlib.util as u,sys\n"
                 "s=u.spec_from_file_location('b',sys.argv[1]);m=u.module_from_spec(s);s.loader.exec_module(m)\n"
                 "print(m.engine_rule('claude/remote/run/abc123/daemon.token'))", str(BRAIN))
         self.assertEqual(r.stdout.strip(), "deny", r.stderr)
+
+
+class SearchReadOnlyTests(unittest.TestCase):
+    """search on a read-only base or .brain: answers from memory, writes nothing to .brain."""
+
+    def setUp(self):
+        work = pathlib.Path.home() / ".cache" / "work-tmp"
+        work.mkdir(parents=True, exist_ok=True)
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="sb5-", dir=str(work)))
+        self.dirs = []
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        for d in self.dirs:                       # restore permissions first so the tree can be removed
+            try:
+                d.chmod(0o700)
+            except OSError:
+                pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _base(self):
+        d = self.tmp / "base"
+        r = run(BRAIN, "init", d, "--frugal=no")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.write(d, "wiki/projects/project-a.md", PAGE.format(t="Project A", s="interview",
+                                                                  b="The north-star metric is weekly-active-readers."))
+        return d
+
+    def write(self, d, rel, text):
+        p = pathlib.Path(d) / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def snapshot(self, d):
+        out = {}
+        for root, dirs, files in os.walk(d):
+            for name in dirs + files:
+                p = pathlib.Path(root) / name
+                st = p.stat()
+                digest = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "dir"
+                out[p.relative_to(d).as_posix()] = (st.st_mtime_ns, digest)
+        return out
+
+    def search(self, d, q="weekly-active-readers"):
+        return run(d / "tools" / "brain.py", "search", q)
+
+    def lock(self, p):
+        p.chmod(0o500)
+        self.dirs.append(p)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores chmod read-only")
+    def test_readonly_brain_with_existing_db_searches_and_writes_nothing(self):
+        d = self._base()
+        self.assertEqual(self.search(d).returncode, 0)          # writable run builds .brain/search.db
+        self.assertTrue((d / ".brain/search.db").is_file())
+        before = self.snapshot(d / ".brain")
+        self.lock(d / ".brain")
+        r = self.search(d)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("wiki/projects/project-a.md", r.stdout)
+        self.assertEqual(self.snapshot(d / ".brain"), before)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores chmod read-only")
+    def test_readonly_brain_without_db_searches_in_memory(self):
+        d = self._base()
+        (d / ".brain").mkdir(exist_ok=True)
+        self.assertFalse((d / ".brain/search.db").exists())
+        before = self.snapshot(d / ".brain")
+        self.lock(d / ".brain")
+        r = self.search(d)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("wiki/projects/project-a.md", r.stdout)
+        self.assertFalse((d / ".brain/search.db").exists())
+        self.assertEqual(self.snapshot(d / ".brain"), before)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores chmod read-only")
+    def test_readonly_base_without_brain_creates_nothing(self):
+        d = self._base()
+        shutil.rmtree(d / ".brain", ignore_errors=True)
+        self.lock(d)
+        r = self.search(d)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("wiki/projects/project-a.md", r.stdout)
+        self.assertFalse((d / ".brain").exists())
+
+    def test_writable_search_still_writes_db_and_returns_hits(self):
+        d = self._base()
+        r = self.search(d)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("wiki/projects/project-a.md", r.stdout)
+        self.assertTrue((d / ".brain/search.db").is_file())
+        self.assertEqual(self.search(d, "zzzunfindable").returncode, 1)
+
+
+def plan_text(status="doing", left="", needs="", updated="2026-11-11", project="demo", front=True):
+    fm = (f"---\ntitle: P\nstatus: {status}\nowner: me\nproject: {project}\nstarted: 2026-11-01\n"
+          f"updated: {updated}\ndone_when: x\n---\n\n") if front else ""
+    return (fm + "# P\n\n## NOW\n- Done: a\n- In progress: b\n- Next: c\n"
+            f"- Left: {left}\n- Needs the owner: {needs}\n\n## Steps\n- [ ] one\n\n## Log\n- x\n")
+
+
+class PlanSystemTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.d = self.fresh()
+
+    def test_template_has_the_now_block(self):
+        t = (REPO / "templates/plan.md").read_text()
+        for k in ("status:", "owner:", "project:", "started:", "updated:", "done_when:", "## NOW", "- Done:",
+                  "- In progress:", "- Next:", "- Left:", "- Needs the owner:", "## Steps", "## Log"):
+            self.assertIn(k, t)
+        self.assertTrue((self.d / "templates/plan.md").is_file())
+
+    def test_register_content(self):
+        self.write(self.d, "plans/alpha.md", plan_text("doing", left="x; y", needs="a key"))
+        self.write(self.d, "plans/README.md", "# not a plan\n")
+        self.write(self.d, "plans/done/old.md", plan_text("done"))
+        self.write(self.d, "projects/app/PLAN.md", plan_text("waiting", project="app"))
+        self.write(self.d, "projects/web/PROGRESS.md", plan_text(front=False))
+        self.write(self.d, "projects/.worktrees/app/br/PLAN.md", plan_text("doing"))
+        r = self.brain(self.d, "plans", "--print")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        o = r.stdout
+        self.assertIn("never edit by hand", o)
+        self.assertIn("- plans/alpha.md | doing | owner: me | project: demo | updated: 2026-11-11 | left: 2 | "
+                      "needs: a key", o)
+        self.assertIn("projects/app/PLAN.md | waiting", o)
+        self.assertIn("projects/web/PROGRESS.md | unknown", o)
+        self.assertNotIn("README", o)
+        self.assertNotIn(".worktrees", o)
+        self.assertNotIn("plans/done/old.md", o)
+        self.assertIn("- done: 1", o)
+
+        self.assertLess(o.index("alpha.md"), o.index("projects/app/PLAN.md"))   # doing before waiting
+        self.assertFalse((self.d / "wiki/plans.md").exists())
+        r = self.brain(self.d, "plans")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        page = (self.d / "wiki/plans.md").read_text()
+        self.assertTrue(page.startswith("---\ntitle: Plans\n"))
+        for k in ("sources:", "updated:", "scope:"):
+            self.assertIn(k, page)
+
+
+    def test_plan_without_updated_uses_file_date(self):
+        f = self.write(self.d, "plans/beta.md", "# beta\n\n## NOW\n- Left: x\n")
+        f = self.d / "plans/beta.md"
+        os.utime(f, (1764000000, 1764000000))
+        o = self.brain(self.d, "plans", "--print").stdout
+        day = time.strftime("%Y-%m-%d", time.localtime(1764000000))
+        self.assertIn(f"- plans/beta.md | unknown | owner: - | project: - | updated: {day} |", o)
+
+    def test_close_refuses_then_moves(self):
+        f = self.write(self.d, "plans/alpha.md", plan_text("doing", left="one thing"))
+        r = self.brain(self.d, "plans", "--close", "plans/alpha.md")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Left", r.stdout)
+        self.assertTrue(f.is_file())
+        self.assertIn("status: doing", f.read_text())
+        f.write_text(plan_text("doing", left="none"))
+        r = self.brain(self.d, "plans", "--close", "plans/alpha.md")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(f.exists())
+        moved = (self.d / "plans/done/alpha.md").read_text()
+        self.assertIn("status: done", moved)
+        self.assertIn("updated: 2026-11-11", moved)     # BRAIN_TODAY of the test env
+        self.assertIn("- done: 1", (self.d / "wiki/plans.md").read_text())
+
+    def test_close_project_plan_stays(self):
+        f = self.write(self.d, "projects/app/PLAN.md", plan_text("doing", left="-"))
+        r = self.brain(self.d, "plans", "--close", str(f))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("status: done", f.read_text())
+        r = self.brain(self.d, "plans", "--close", "plans/missing.md")
+        self.assertEqual(r.returncode, 1)
+
+    def doctor(self):
+        return self.brain(self.d, "doctor").stdout
+
+    def test_doctor_rows(self):
+        self.write(self.d, "plans/nostatus.md", plan_text(front=False))
+        self.write(self.d, "plans/stale.md", plan_text("doing", updated="2026-10-01"))
+        self.write(self.d, "plans/fresh.md", plan_text("doing", updated="2026-11-10"))
+        self.write(self.d, "plans/lying.md", plan_text("done", left="still open"))
+        self.write(self.d, "plans/finished.md", plan_text("done"))
+        self.write(self.d, "hot.md", "".join(f"- line {i}\n" for i in range(16)))
+        self.write(self.d, "oddfolder/x.md", "x\n")
+        self.write(self.d, ".hidden/x.md", "x\n")
+        o = self.doctor()
+        self.assertRegex(o, r"WARN.*plans/nostatus\.md has no status")
+        self.assertRegex(o, r"WARN.*plans/stale\.md is `doing`.*days ago")
+        self.assertNotIn("plans/fresh.md is", o)
+        self.assertRegex(o, r"WARN.*plans/lying\.md is `done`.*Left")
+        self.assertRegex(o, r"INFO.*plans/finished\.md.*brain\.py plans --close plans/finished\.md")
+        self.assertRegex(o, r"WARN.*hot\.md has 16 non-empty lines")
+        self.assertIn("unknown top folder oddfolder: move it into the layout (see wiki/how-this-base-works.md)", o)
+        self.assertNotIn("unknown top folder .hidden", o)
+        self.assertNotIn("unknown top folder wiki", o)
+
+    def test_doctor_active_repo_without_plan(self):
+        app = self.d / "projects/app"
+        _git_repo(app)
+        o = self.doctor()
+        self.assertRegex(o, r"WARN.*projects/app has commits in the last 14 days but no plan")
+        self.write(self.d, "projects/app/PLAN.md", plan_text("doing", updated="2026-11-11"))
+        self.assertNotIn("projects/app has commits", self.doctor())
+
+    def gate(self, obj, raw=None):
+        r = run(self.d / "tools/brain.py", "plan-gate", "--base", self.d,
+                inp=raw if raw is not None else json.dumps(obj))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_plan_gate(self):
+        d = str(self.d)
+        w = lambda p, tool="Write", cwd=d: {"tool_name": tool, "tool_input": {"file_path": p}, "cwd": cwd}
+        out = self.gate(w(d + "/projects/app/src/a.py"))
+        j = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual((j["hookEventName"], j["permissionDecision"]), ("PreToolUse", "deny"))
+        self.assertIn("No plan for project app: create projects/app/PLAN.md from templates/plan.md first", j["permissionDecisionReason"])
+        self.assertIn("deny", self.gate(w("projects/app/a.py")))                   # relative to cwd = base
+        self.assertIn("deny", self.gate(w(d + "/projects/app/a.py", "Edit")))
+        self.assertIn("project app", self.gate(w(d + "/projects/.worktrees/app/br/a.py")))
+        self.assertEqual(self.gate(w(d + "/projects/app/PLAN.md")), "")           # the plan itself
+        self.assertEqual(self.gate(w(d + "/projects/app/PROGRESS.md")), "")
+        self.assertEqual(self.gate(w(d + "/wiki/x.md")), "")                      # outside projects
+        self.assertEqual(self.gate(w("/etc/hosts")), "")
+        self.assertEqual(self.gate(w(d + "/projects/app/a.py", "Bash")), "")      # not a file tool
+        self.assertEqual(self.gate("{not json", raw="{not json"), "")
+        self.assertEqual(self.gate(None, raw=""), "")
+        self.assertEqual(self.gate({"tool_name": "Write", "tool_input": {}}), "")
+        self.write(self.d, "projects/app/PLAN.md", plan_text())
+        self.assertEqual(self.gate(w(d + "/projects/app/src/a.py")), "")          # plan exists: allowed
+        self.assertEqual(self.gate(w(d + "/projects/.worktrees/app/br/a.py")), "")
+
+    def test_mcp_now_me_plans(self):
+        self.write(self.d, "hot.md", "# Now\n- token-hot-42\n")
+        self.write(self.d, "plans/alpha.md", plan_text("doing"))
+        s = McpSession(self.d)
+        self.addCleanup(lambda: s.p.poll() is None and s.p.kill())
+        s.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                              "clientInfo": {"name": "t", "version": "1"}})
+        names = {t["name"] for t in s.call("tools/list")["result"]["tools"]}
+        self.assertTrue({"recent", "search", "list_pages", "read_page", "save_note", "now", "me", "plans"} <= names)
+        t, err = s.tool("now")
+        self.assertFalse(err); self.assertIn("token-hot-42", t); self.assertNotIn("log.md", t)
+        t, err = s.tool("me")
+        self.assertFalse(err); self.assertIn("who-i-am", t)
+        t, err = s.tool("me", page="who-i-am")
+        self.assertFalse(err); self.assertTrue(t.strip())
+        t, err = s.tool("me", page="../hot")
+        self.assertTrue(err)
+        t, err = s.tool("plans")
+        self.assertFalse(err); self.assertIn("plans/alpha.md | doing", t)
+        s.close()

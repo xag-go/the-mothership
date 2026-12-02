@@ -33,7 +33,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.19"
+VERSION = "1.2.20"
 ROOT = Path(__file__).resolve().parent
 LOCK = "components.lock"
 STATE = ".mothership.json"
@@ -56,7 +56,7 @@ OWNED = {".kits.json", STATE, "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".gitignore
          ".brain/watch.lock", ".brain/collector.lock", ".brain/kick",
          # pages Skeleton Base 1.7.4+ writes itself (it keeps them on uninstall when the owner added text)
          "wiki/glossary.md", "wiki/how-this-base-works.md", "wiki/sessions.md", "wiki/memories.md", "wiki/dashboard.md",
-         "wiki/decisions-newest.base", "wiki/projects-by-status.base", "wiki/stale-pages.base"}
+         "wiki/decisions-newest.base", "wiki/projects-by-status.base", "wiki/stale-pages.base", "wiki/plans.md"}
 OWNED_PREFIXES = (".brain/pycache/", "wiki/weekly/")
 STEPS = ("stage", "base-init", "frugal-project", "connect", "frugal-global", "frugal-kit-key", "claude-access", "reconnect",
          "systemd", "checks")

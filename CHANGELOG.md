@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.20 (2026-12-02)
+
+- Skeleton Base 1.8.0 `5ee515a`: one plan per piece of work, made visible and checked. `templates/plan.md` (NOW
+  block), `brain.py plans` writes `wiki/plans.md` (every plan of the base and of each project, open or done),
+  `plans --close` refuses while Left still lists items, doctor warns on stale or unclear plans, a long hot.md, a
+  recent project without a plan and unknown top folders, `brain.py plan-gate` (Claude Code PreToolUse hook) stops
+  edits in a project with no plan, MCP tools `now`, `me`, `plans`. The guide says where each new thing goes.
+  `wiki/plans.md` is owned by the product.
+
 ## v1.2.19 (2026-11-15)
 
 - Skeleton Base 1.7.8 `4275d0e`: a pinned tool's old path keeps its guard (adopt, link moves and watch refuse it);
