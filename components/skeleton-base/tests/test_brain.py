@@ -537,7 +537,7 @@ class InitTests(Base):
                     "wiki/index.md", "wiki/log.md", "wiki/glossary.md", "wiki/me/who-i-am.md", "wiki/me/goals.md",
                     "wiki/me/how-to-talk-to-me.md", "board/README.md", "board/board.base", "agents/assistant.md",
                     "agents/twin.md", "progress/agents.log", "maps/README.md", "templates/card.md",
-                    "skills/base-ingest/SKILL.md", "skills/base-lint/SKILL.md", "tools/brain.py", ".kits.json",
+                    "templates/memory-note.md", "skills/base-ingest/SKILL.md", "skills/base-lint/SKILL.md", "tools/brain.py", ".kits.json",
                     ".gitignore", ".stignore", "SECURITY.md"]:
             self.assertTrue((d / rel).is_file(), rel)
         self.assertTrue((d / "raw" / "inbox").is_dir())           # 1.7.4: content folders appear with their first page
@@ -1129,7 +1129,7 @@ class ConnectTests(HomeBase):
                       r.stdout)
         k = json.loads((self.base / ".kits.json").read_text())["kits"]["base-folder"]["connect"]
         self.assertEqual(sorted(k["blocks"]), [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"])
-        self.assertEqual(len(k["timer"]), 4)          # collect service + timer, tidy service + timer
+        self.assertEqual(len(k["timer"]), 6)          # collect, tidy and review: service + timer each
         ts, tt = (u / "skeleton-base-tidy.service").read_text(), (u / "skeleton-base-tidy.timer").read_text()
         self.assertIn(f"tidy --base {self.base} --quiet", ts)
         self.assertIn("OnCalendar=*-*-* 00/6:00:00", tt)
@@ -7001,7 +7001,8 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.3")
+        self.assertEqual(B.RELEASE, "1.8.4")
+        self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
     # -- action 3
@@ -7941,3 +7942,181 @@ class PlanFormatAndLayoutTests(Base):
         self.assertNotIn("unknown top folder private", txt)
         self.assertNotIn("unknown top folder team-commit", txt)
         self.assertIn("unknown top folder odd", txt)
+
+
+# ---------------------------------------------------------------- 1.8.4: transcript search, memory notes, review
+class SearchTranscriptTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="skb-tsearch-"))
+        self.addCleanup(force_rmtree, self.tmp)
+        self.home = self.tmp / "home"
+        (self.home / ".claude/projects/-x").mkdir(parents=True)
+        (self.home / ".codex/sessions/2026/12/02").mkdir(parents=True)
+        claude = [
+            {"type": "user", "message": {"role": "user", "content": "Project Alpha pricing is 30 dollars, key " + "sk-" + "abcdefghijklmnopqrstuvwxyz123"}, "timestamp": "2026-12-02T10:00:00Z"},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Alpha pricing noted"}]}, "timestamp": "2026-12-02T10:01:00Z"},
+            {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "Project Alpha pricing"}]}, "timestamp": "2026-12-02T10:02:00Z"},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "alpha pricing"}}]}},
+        ]
+        self.claude = self.home / ".claude/projects/-x/a.jsonl"
+        self.claude.write_text("\n".join(json.dumps(o) for o in claude[:2] + [claude[2], claude[3]]) + "\n{not json\n")
+        codex = [
+            {"timestamp": "2026-12-02T09:00:00Z", "payload": {"type": "user_message", "message": "Alpha pricing for Codex"}},
+            {"timestamp": "2026-12-02T09:00:01Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Codex says alpha pricing is 30"}]}},
+            {"timestamp": "2026-12-02T09:00:02Z", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "alpha pricing rules"}]}},
+        ]
+        self.codex = self.home / ".codex/sessions/2026/12/02/rollout-2026-12-02T09-00-00-abc.jsonl"
+        self.codex.write_text("\n".join(json.dumps(o) for o in codex) + "\n")
+
+    def test_hits_roles_words_redaction(self):
+        hits = B.transcript_hits(self.home, "alpha pricing")
+        self.assertEqual(sorted((h["tool"], h["role"]) for h in hits),
+                         [("claude-code", "assistant"), ("claude-code", "user"),
+                          ("codex", "assistant"), ("codex", "user")])
+        self.assertEqual([h["role"] for h in B.transcript_hits(self.home, "alpha pricing", roles=("user",))],
+                         ["user", "user"])
+        self.assertEqual(B.transcript_hits(self.home, "alpha zebra"), [], "every word must match")
+        out = " ".join(h["snippet"] for h in hits)
+        self.assertNotIn("sk-" + "abcdefghijklmnop", out)
+        self.assertIn("[secret removed]", out)
+        self.assertEqual(len(B.transcript_hits(self.home, "alpha pricing", limit=1)), 1)
+
+    def test_days_filter_skips_old_files(self):
+        old = time.time() - 30 * 86400
+        os.utime(self.codex, (old, old))
+        hits = B.transcript_hits(self.home, "alpha pricing", days=7)
+        self.assertEqual({h["tool"] for h in hits}, {"claude-code"})
+
+    def test_cli_prints_and_writes_nothing(self):
+        base = self.tmp / "base"
+        base.mkdir()
+        before = tree(self.home)
+        r = run(REPO / "tools/brain.py", "search", "--transcripts", "alpha pricing", env={"HOME": str(self.home)},
+                cwd=base)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("search: 4 hit(s) in 2 transcript(s)", r.stderr)
+        self.assertRegex(r.stdout, r"2026-12-02 \d\d:\d\d \| claude-code \| user \| ~/\.claude/projects/-x/a\.jsonl \| ")
+        self.assertEqual(tree(self.home), before, "read-only")
+        self.assertEqual(list(base.iterdir()), [])
+        r = run(REPO / "tools/brain.py", "search", "--transcripts", "nothing-like-this", env={"HOME": str(self.home)},
+                cwd=base)
+        self.assertEqual(r.returncode, 1)
+        r = run(REPO / "tools/brain.py", "search", "--days", "3", "alpha", env={"HOME": str(self.home)}, cwd=base)
+        self.assertEqual(r.returncode, 1, "--days needs --transcripts")
+
+
+class MemoryNoteTests(Base):
+    def test_template_and_agents_rule(self):
+        t = (REPO / "templates/memory-note.md").read_text()
+        for k in ("title:", "sources:", "updated:", "scope:", "checked:", "confidence:", "**Why:**",
+                  "**How to apply:**"):
+            self.assertIn(k, t)
+        d = self.fresh()
+        self.assertTrue((d / "templates/memory-note.md").is_file())
+        a = (d / "AGENTS.md").read_text()
+        self.assertIn("(checked: <how>, <date>)", a)
+        self.assertIn("(not confirmed)", a)
+        self.assertIn("templates/memory-note.md", a)
+        self.assertLess(len(a.encode()), 24 * 1024)
+
+
+REVIEW_HARNESS = r'''#!/usr/bin/env python3
+import json, os, pathlib, re, sys
+a = sys.argv[1:]
+pathlib.Path(os.environ["FAKE_LOG"]).open("a").write(json.dumps(a) + "\n")
+prompt = a[a.index("-p") + 1]
+mode = os.environ.get("FAKE_REVIEW", "edit")
+base = pathlib.Path(os.environ["FAKE_BASE"])
+page = base / re.search(r"Read (wiki/\S+?\.md)\.", prompt).group(1)
+t = page.read_text()
+if mode in ("edit", "other"):
+    page.write_text(t + "\n- Corrected: Project Alpha pricing is 30 (checked: transcript 2026-12-02)\n")
+if mode == "other":
+    (base / "hot.md").write_text("changed by the harness\n")
+if mode == "shrink":
+    page.write_text(t[:len(t) // 5])
+print("reviewed")
+'''
+
+
+class ReviewTests(FileBase):
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        p = self.bin / "claude"
+        p.write_text(REVIEW_HARNESS.replace("/usr/bin/env python3", sys.executable))
+        p.chmod(0o755)
+        self.calls_log = self.tmp / "review-calls.log"
+        self.calls_log.write_text("")
+        body = "\n".join(f"- Line {i}: Project Alpha keeps its notes in plain text, as the owner set it up." for i in range(12))
+        self.write(self.base / "wiki", "projects/project-alpha.md", PAGE.format(
+            t="Project Alpha", s="notes", b=body).replace("updated: 2026-11-11", "updated: 2026-12-02"))
+        self.ok("index")
+        (self.home / ".claude/projects/-x").mkdir(parents=True)
+        self.transcript = self.home / ".claude/projects/-x/s.jsonl"
+        self.transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content":
+                                               "Project Alpha pricing is 30 dollars now."},
+                                               "timestamp": "2026-12-02T10:00:00Z"}) + "\n")
+        self.path = os.pathsep.join([str(self.bin), "/usr/bin", "/bin"])
+
+    def review(self, *args, mode="edit", code=None):
+        r = run(self.base / "tools" / "brain.py", "review", "--base", self.base, *args,
+                env={"HOME": str(self.home), "PATH": self.path, "FAKE_LOG": str(self.calls_log),
+                     "FAKE_REVIEW": mode, "FAKE_BASE": str(self.base), "BRAIN_TODAY": "2026-12-03"})
+        if code is not None:
+            self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r
+
+    def calls(self):
+        return [l for l in self.calls_log.read_text().splitlines() if l.strip()]
+
+    def test_edit_is_kept_logged_and_not_repeated(self):
+        r = self.review(code=0)
+        self.assertIn("1 page(s) checked, 1 changed", r.stdout)
+        self.assertIn("Corrected: Project Alpha pricing", self.page("projects/project-alpha.md"))
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("| review | claude: 1 page(s) checked, 1 changed | wiki/projects/project-alpha.md",
+                      (self.base / "progress/agents.log").read_text())
+        self.assertIn("review | weekly review", (self.base / "wiki/log.md").read_text())
+        self.assertEqual(len(json.loads((self.base / ".brain/review.json").read_text())["done"]), 2)
+        r = self.review(code=0)
+        self.assertIn("needs a check", r.stdout)
+        self.assertEqual(len(self.calls()), 1, "same text: skipped")
+
+    def test_other_file_and_shrunk_page_are_put_back(self):
+        hot0, page0 = (self.base / "hot.md").read_text(), self.page("projects/project-alpha.md")
+        r = self.review(code=0, mode="other")
+        self.assertIn("put back", r.stdout)
+        self.assertEqual((self.base / "hot.md").read_text(), hot0)
+        self.assertEqual(self.page("projects/project-alpha.md"), page0)
+        self.review(code=0, mode="shrink")
+        self.assertEqual(self.page("projects/project-alpha.md"), page0)
+        self.assertIn('"ok": false', (self.base / ".brain/review.log").read_text())
+        self.assertFalse((self.base / ".brain/review.json").exists() and
+                         json.loads((self.base / ".brain/review.json").read_text()).get("done"))
+
+    def test_no_evidence_is_skipped(self):
+        self.transcript.write_text("")
+        self.review(code=0)
+        self.assertEqual(self.calls(), [], "no model call without evidence")
+        self.assertIn("no evidence", (self.base / ".brain/review.log").read_text())
+
+    def test_dry_run_runs_nothing(self):
+        page0 = self.page("projects/project-alpha.md")
+        r = self.review("--dry-run", code=0)
+        self.assertIn("dry run", r.stdout)
+        self.assertIn("projects/project-alpha.md", r.stdout)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.page("projects/project-alpha.md"), page0)
+        self.assertFalse((self.base / ".brain/review.json").exists())
+
+    def test_usage_and_timer_unit(self):
+        self.review("--days", "0", code=1)
+        u = B.review_unit_texts(self.base)
+        tmr = u[f".config/systemd/user/{B.REVIEW_UNIT}.timer"]
+        self.assertIn("OnCalendar=Sun *-*-* 04:20", tmr)
+        self.assertIn("Persistent=true", tmr)
+        self.assertIn(f"review --base {self.base} --quiet", u[f".config/systemd/user/{B.REVIEW_UNIT}.service"])
+
+

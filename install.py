@@ -33,15 +33,17 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.23"
+VERSION = "1.2.24"
 ROOT = Path(__file__).resolve().parent
 LOCK = "components.lock"
 STATE = ".mothership.json"
 DEFAULT_BASE = "~/skeleton-base-home"
 SB, FB = "skeleton-base", "frugal-bridge"
 COMPONENTS = (SB, FB)
-WATCH_UNITS = ["skeleton-base-watch.service", "skeleton-base-collect.timer", "skeleton-base-tidy.timer"]
-TIMER_UNITS = ["skeleton-base-collect.timer", "skeleton-base-tidy.timer"]   # tidy: Skeleton Base 1.5.0+ connect
+WATCH_UNITS = ["skeleton-base-watch.service", "skeleton-base-collect.timer", "skeleton-base-tidy.timer",
+               "skeleton-base-review.timer"]          # review: Skeleton Base 1.8.4+ connect
+TIMER_UNITS = ["skeleton-base-collect.timer", "skeleton-base-tidy.timer",   # tidy: Skeleton Base 1.5.0+ connect
+               "skeleton-base-review.timer"]                                # review: 1.8.4+
 UNIT_DIR = ".config/systemd/user"
 PAYLOAD = ("install.py", LOCK, "components", "LICENSE", "README.md", "CHANGELOG.md")
 SKIP = {"__pycache__", ".git"}

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.24 (2026-12-03)
+
+- Skeleton Base 1.8.4 `4a89dee`: `search --transcripts` searches the AI tools' transcripts (read-only); a
+  memory-note template and a rule that every saved fact says how it was checked; `review`, a weekly pass that
+  compares recently changed `wiki/me` and `wiki/projects` pages with what the owner said and fixes or marks them.
+- The installer also enables the Sunday `skeleton-base-review.timer` when the base's connect wrote it.
+
 ## v1.2.23 (2026-12-03)
 
 - Skeleton Base 1.8.3: project plans without a status line get one from the file date (marked as such); doctor

@@ -676,19 +676,23 @@ class SystemdTests(Base):
     def test_yes_enables_units_when_systemctl_works_and_uninstall_disables(self):
         self.fake_systemctl()
         out = self.ms("--yes")
-        self.assertIn("systemd: enabled skeleton-base-watch.service skeleton-base-collect.timer skeleton-base-tidy.timer", out)
+        self.assertIn("systemd: enabled skeleton-base-watch.service skeleton-base-collect.timer skeleton-base-tidy.timer "
+                      "skeleton-base-review.timer", out)
         log = self.sd_log.read_text()
-        self.assertIn("--user enable --now skeleton-base-watch.service skeleton-base-collect.timer skeleton-base-tidy.timer", log)
+        self.assertIn("--user enable --now skeleton-base-watch.service skeleton-base-collect.timer skeleton-base-tidy.timer "
+                      "skeleton-base-review.timer", log)
         self.sd_log.write_text("")
         out = self.ms("update", "--yes")                       # a running watcher must load the new code
         self.assertIn("--user try-restart skeleton-base-watch.service", self.sd_log.read_text())
         self.assertIn("restarted skeleton-base-watch.service", out)
         self.assertEqual(self.state()["systemd"]["enabled_by_us"],
-                         ["skeleton-base-watch.service", "skeleton-base-collect.timer", "skeleton-base-tidy.timer"])
+                         ["skeleton-base-watch.service", "skeleton-base-collect.timer", "skeleton-base-tidy.timer",
+                          "skeleton-base-review.timer"])
         self.ms("uninstall")
         self.assertIn("--user disable --now skeleton-base-watch.service skeleton-base-collect.timer "
-                      "skeleton-base-tidy.timer", self.sd_log.read_text())
-        for u in ("skeleton-base-tidy.timer", "skeleton-base-tidy.service", "skeleton-base-watch.service"):
+                      "skeleton-base-tidy.timer skeleton-base-review.timer", self.sd_log.read_text())
+        for u in ("skeleton-base-tidy.timer", "skeleton-base-tidy.service", "skeleton-base-watch.service",
+                  "skeleton-base-review.timer", "skeleton-base-review.service"):
             self.assertFalse((self.home / ".config/systemd/user" / u).exists(), u)
 
     def test_upgrade_from_an_install_without_the_tidy_timer_enables_it_and_uninstall_removes_it(self):

@@ -111,6 +111,8 @@ python3 tools/brain.py check           # AGENTS.md size (warn 24 KiB, fail 32 Ki
 python3 tools/brain.py collect         # copy new items from your tools' own memories, then file them (0 tokens)
 python3 tools/brain.py file --dry-run  # where each new collected item would go, and why
 python3 tools/brain.py tidy --check    # is a tidy due? (free: never calls a model)
+python3 tools/brain.py search --transcripts "word" [--days 7]  # the AI tools' transcripts, read-only
+python3 tools/brain.py review --dry-run  # weekly pass: which recent pages, what evidence (calls nothing)
 python3 tools/brain.py sessions        # wiki/sessions.md: one line per agent session (Claude Code, Codex, Hermes)
 python3 tools/brain.py plans           # wiki/plans.md: open plans; plans --close PATH; plan-gate = Claude Code hook
 python3 tools/brain.py products        # wiki/products.md: each product, installed release, source commit, where it lives

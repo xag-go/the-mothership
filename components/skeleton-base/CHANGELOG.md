@@ -2,6 +2,15 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.4 - 2026-12-03
+
+- `search --transcripts QUERY [--days N]` searches the AI tools' own transcripts (Claude Code, Codex) read-only: nothing
+  is copied or indexed, secrets are redacted, hits print with date, tool, role and file.
+- Memory notes: new `templates/memory-note.md` (checked, confidence: confirmed | not confirmed); the base's AGENTS.md
+  rule says every saved fact states how it was checked.
+- `review` (weekly, Sunday 04:20 timer): recent `wiki/me` and `wiki/projects` pages are compared with what you said in
+  your transcripts; corrections are kept with their date, and a change is kept only when code checks pass.
+
 ## v1.8.3 - 2026-12-03
 
 - Plans: a project's own `PLAN.md` / `PROGRESS.md` with no status line (often another kit's format) gets its status
