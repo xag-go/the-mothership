@@ -2,6 +2,15 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.3 - 2026-12-03
+
+- Plans: a project's own `PLAN.md` / `PROGRESS.md` with no status line (often another kit's format) gets its status
+  from the file date (changed in the last 7 days = doing, else waiting); the register marks it "(from the file
+  date)" and doctor no longer warns about it. A `# NOW` heading (level 1, as Frugal-Bridge writes it) counts as the
+  NOW block.
+- Doctor's unknown-top-folder check knows every folder the kit itself names (runs, private, scratch, apps,
+  sources, ...) and the owner's own list in `.brain/layout.json` (`extra_top`, each with a reason).
+
 ## v1.8.2 - 2026-12-03
 
 - The size check of Hermes rules files reads `context_file_max_chars` from the `config.yaml` next to each SOUL.md

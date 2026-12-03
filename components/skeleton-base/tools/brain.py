@@ -198,7 +198,7 @@ import time
 import urllib.parse
 
 VERSION = "1"
-RELEASE = "1.8.2"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.3"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -13023,7 +13023,7 @@ def plan_now(text):
     """{'left': [items], 'needs': str} from the `## NOW` block (and a sub-bullet list under Left)."""
     body, lines, inside, left, needs, in_left = text, [], False, [], "", False
     for line in body.splitlines():
-        if re.match(r"^##\s+NOW\b", line, re.I):
+        if re.match(r"^#{1,2}\s+(?:[^\n]*?\s)?NOW\b", line):
             inside = True; continue
         if inside and re.match(r"^#{1,2}\s", line):
             break
@@ -13059,9 +13059,18 @@ def plan_info(base, path, kind):
     now = plan_now(t)
     st = fm.get("status", "").strip().lower()
     proj = fm.get("project", "") or (path.parent.name if kind == "project" else "")
+    inferred = False
+    if not st and kind == "project":
+        # a project's own PLAN.md / PROGRESS.md kept in its repo, often in another kit's format (no frontmatter):
+        # changed in the last 7 days = doing, else waiting; the register says the status was read from the date
+        try:
+            st = "doing" if time.time() - os.path.getmtime(path) <= 7 * 86400 else "waiting"
+            inferred = True
+        except OSError:
+            st = ""
     return {"path": rel(path, base), "kind": kind, "status": st or "unknown", "owner": fm.get("owner", "") or "-",
             "project": proj or "-", "updated": fm.get("updated", "") or plan_mtime(path), "left": now["left"],
-            "needs": now["needs"]}
+            "needs": now["needs"], "inferred": inferred}
 
 
 def plans_all(base):
@@ -13084,7 +13093,7 @@ def plans_text(base):
            f"## Open ({len(openp)})", ""]
     order = {s: i for i, s in enumerate(("doing", "waiting", "todo", "unknown"))}
     for p in sorted(openp, key=lambda x: (order.get(x["status"], 9), x["path"])):
-        out.append(page_safe(f"- {p['path']} | {p['status']} | owner: {p['owner']} | project: {p['project']} | "
+        out.append(page_safe(f"- {p['path']} | {p['status']}{' (from the file date)' if p.get('inferred') else ''} | owner: {p['owner']} | project: {p['project']} | "
                              f"updated: {p['updated']} | left: {len(p['left'])} | needs: {p['needs'] or '-'}"))
     if not openp:
         out.append("- no open plans")
@@ -13185,10 +13194,21 @@ def doctor_plans(base):
     except OSError:
         tops = []
     for t in tops:
-        if t.name not in KNOWN_TOP:
+        if t.name not in KNOWN_TOP | {n for n, _ in GUIDE_FOLDERS} | set(LAZY_DIRS) | layout_extra(base):
             rows.append(("INFO", f"unknown top folder {t.name}: move it into the layout "
                                  "(see wiki/how-this-base-works.md)"))
     return rows
+
+
+def layout_extra(base):
+    """Top folders the owner keeps on purpose, from .brain/layout.json {"extra_top": [{"path": NAME, "reason": ...}]}
+    (a reason is required: a folder kept without one is still reported)."""
+    try:
+        d = json.loads(read(pathlib.Path(base) / ".brain/layout.json") or "{}")
+    except ValueError:
+        return set()
+    return {x["path"].strip("/") for x in d.get("extra_top", []) or []
+            if isinstance(x, dict) and isinstance(x.get("path"), str) and str(x.get("reason", "")).strip()}
 
 
 def plan_gate(base, raw):

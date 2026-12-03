@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.23 (2026-12-03)
+
+- Skeleton Base 1.8.3: project plans without a status line get one from the file date (marked as such); doctor
+  knows the folders the kit names itself and the owner's own `.brain/layout.json` list.
+
 ## v1.2.22 (2026-12-03)
 
 - Skeleton Base 1.8.2 `b9aceed`: the Hermes rules size check reads `context_file_max_chars` from the config.yaml

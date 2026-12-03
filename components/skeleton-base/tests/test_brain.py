@@ -7001,7 +7001,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.2")
+        self.assertEqual(B.RELEASE, "1.8.3")
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
     # -- action 3
@@ -7760,7 +7760,7 @@ class PlanSystemTests(Base):
         self.assertIn("- plans/alpha.md | doing | owner: me | project: demo | updated: 2026-11-11 | left: 2 | "
                       "needs: a key", o)
         self.assertIn("projects/app/PLAN.md | waiting", o)
-        self.assertIn("projects/web/PROGRESS.md | unknown", o)
+        self.assertIn("projects/web/PROGRESS.md | doing (from the file date)", o)
         self.assertNotIn("README", o)
         self.assertNotIn(".worktrees", o)
         self.assertNotIn("plans/done/old.md", o)
@@ -7912,3 +7912,32 @@ class BrainUpgradeTests(Base):
         self.assertFalse(B.older_release(b'RELEASE = "9.0.0"\n', B.RELEASE))
         self.assertTrue(B.older_release(b'RELEASE = "1.7.9"\n', "1.8.0"))
         self.assertFalse(B.older_release(b'no release line', "1.8.0"))
+
+
+class PlanFormatAndLayoutTests(Base):
+    def test_project_plan_without_status_and_level1_now(self):
+        d = self.fresh()
+        self.write(d, "projects/kit/PROGRESS.md", "# NOW (rewritten each step)\n- Done: a\n- Left: x; y\n")
+        f = d / "projects/kit/PROGRESS.md"
+        o = self.brain(d, "plans", "--print").stdout
+        self.assertIn("projects/kit/PROGRESS.md | doing (from the file date)", o)
+        self.assertIn("left: 2", o)
+        os.utime(f, (1700000000, 1700000000))
+        o = self.brain(d, "plans", "--print").stdout
+        self.assertIn("projects/kit/PROGRESS.md | waiting (from the file date)", o)
+        rows = [t for _, t in B.doctor_plans(d)] if hasattr(B, "doctor_plans") else []
+        self.assertFalse(any("projects/kit/PROGRESS.md has no status" in t for t in rows))
+
+    def test_known_and_extra_top_folders(self):
+        d = self.fresh()
+        for n in ("runs", "private", "team-commit", "odd"):
+            (d / n).mkdir()
+        self.write(d, ".brain/layout.json", json.dumps({"extra_top": [{"path": "team-commit", "reason": "security"},
+                                                                       {"path": "odd"}]}))
+        names = B.layout_extra(d)
+        self.assertEqual(names, {"team-commit"})
+        txt = self.brain(d, "doctor").stdout
+        self.assertNotIn("unknown top folder runs", txt)
+        self.assertNotIn("unknown top folder private", txt)
+        self.assertNotIn("unknown top folder team-commit", txt)
+        self.assertIn("unknown top folder odd", txt)
