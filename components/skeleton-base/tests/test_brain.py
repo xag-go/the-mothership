@@ -3020,6 +3020,17 @@ class SharedFileTests(ToolHome):
         self.assertRegex(r.stdout, r"WARNING ~/.hermes/SOUL.md is \d+ chars: Hermes cuts")
         self.ok("disconnect")
 
+    def test_hermes_cap_comes_from_its_config(self):
+        self.write(self.home, ".hermes/config.yaml", "model: x\ncontext_file_max_chars: 48000  # owner\n")
+        self.write(self.home, ".hermes/SOUL.md", "s" * 21000 + "\n")
+        r = self.ok("connect")
+        self.assertNotIn("WARNING ~/.hermes/SOUL.md", r.stdout)
+        self.ok("disconnect")
+        self.write(self.home, ".hermes/SOUL.md", "s" * 49000 + "\n")
+        r = self.ok("connect")
+        self.assertRegex(r.stdout, r"WARNING ~/.hermes/SOUL.md is \d+ chars: Hermes reads up to context_file_max_chars")
+        self.ok("disconnect")
+
     def test_opencode_v1_and_v2_keys_by_its_version(self):
         self.write(self.home, ".config/opencode/opencode.json", '{"theme": "x"}')
         for ver, perm, mcp in (("1.19.5", True, ["mcp", "skeleton-base"]), ("2.0.1", False,
@@ -6990,7 +7001,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.1")
+        self.assertEqual(B.RELEASE, "1.8.2")
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
     # -- action 3

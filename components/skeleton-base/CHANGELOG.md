@@ -2,6 +2,11 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.2 - 2026-12-03
+
+- The size check of Hermes rules files reads `context_file_max_chars` from the `config.yaml` next to each SOUL.md
+  (main home and each profile): Hermes uses that limit when it is set, so no false "cut at 20,000" warning.
+
 ## v1.8.1 - 2026-12-03
 
 - `init` upgrades a `tools/brain.py` that is an older release of the program copied in by hand (its hash was never

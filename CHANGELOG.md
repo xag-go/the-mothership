@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.22 (2026-12-03)
+
+- Skeleton Base 1.8.2 `b9aceed`: the Hermes rules size check reads `context_file_max_chars` from the config.yaml
+  next to each SOUL.md (main and profiles), so no false "cut at 20,000" warning.
+
 ## v1.2.21 (2026-12-03)
 
 - Skeleton Base 1.8.1 `4e0c23f`: `update` now upgrades a `tools/brain.py` that is an older release copied in by

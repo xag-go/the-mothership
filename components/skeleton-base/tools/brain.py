@@ -198,7 +198,7 @@ import time
 import urllib.parse
 
 VERSION = "1"
-RELEASE = "1.8.1"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.2"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -559,6 +559,15 @@ def older_release(data, new):
         return r is not None and tuple(map(int, r.split("."))) < tuple(map(int, new.split(".")))
     except ValueError:
         return False
+
+
+def hermes_cap(rules_file, cap):
+    """Hermes reads `context_file_max_chars` from the config.yaml next to its SOUL.md (also in a profile folder); when
+    it is set, that is the real limit. Without it Hermes starts at 20,000 and raises it from the model's window."""
+    txt = read(pathlib.Path(rules_file).parent / "config.yaml") or ""
+    m = re.search(r"^context_file_max_chars:\s*(\d+)\s*(?:#.*)?$", txt, re.M)
+    return (int(m.group(1)), cap[1], "Hermes reads up to context_file_max_chars (config.yaml) of a context file") \
+        if m else cap
 
 
 class Installer:
@@ -5511,6 +5520,8 @@ class Connector:
                 cap = TOOLS[k].get("cap")
                 if not cap:
                     continue
+                if k == ".hermes":
+                    cap = hermes_cap(self.home / r, cap)
                 n = len(t.encode()) if cap[1] == "bytes" else len(t)
                 over = n > cap[0]
                 if over or (k == ".codex" and n > cap[0] // 2):
