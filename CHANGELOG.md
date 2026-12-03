@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.21 (2026-12-03)
+
+- Skeleton Base 1.8.1 `4e0c23f`: `update` now upgrades a `tools/brain.py` that is an older release copied in by
+  hand (before, its unrecorded hash made it look like the owner's edit, so 1.2.20 left brain.py at 1.7.9 while
+  `.kits.json` said 1.8.0). The old copy is kept in `.brain/backups/`.
+
 ## v1.2.20 (2026-12-02)
 
 - Skeleton Base 1.8.0 `5ee515a`: one plan per piece of work, made visible and checked. `templates/plan.md` (NOW

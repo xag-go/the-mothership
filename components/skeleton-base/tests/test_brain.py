@@ -6990,7 +6990,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.0")
+        self.assertEqual(B.RELEASE, "1.8.1")
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
     # -- action 3
@@ -7876,3 +7876,28 @@ class PlanSystemTests(Base):
         t, err = s.tool("plans")
         self.assertFalse(err); self.assertIn("plans/alpha.md | doing", t)
         s.close()
+
+
+class BrainUpgradeTests(Base):
+    """A brain.py copied in by hand at an older release (hash never recorded) is upgraded by init, old copy kept."""
+
+    def test_older_hand_copied_brain_is_upgraded(self):
+        d = self.fresh()
+        old = (d / "tools/brain.py").read_text().replace(f'RELEASE = "{B.RELEASE}"', 'RELEASE = "1.0.1"', 1) + "# x\n"
+        (d / "tools/brain.py").write_text(old)
+        r = self.init(d)
+        self.assertIn("older release 1.0.1", r.stdout)
+        self.assertEqual((d / "tools/brain.py").read_bytes(), BRAIN.read_bytes())
+        baks = list((d / ".brain/backups").glob("brain.py.1.0.1.*"))
+        self.assertEqual(len(baks), 1)
+        self.assertEqual(baks[0].read_text(), old)
+
+    def test_same_or_newer_release_with_edits_is_kept(self):
+        d = self.fresh()
+        mine = (d / "tools/brain.py").read_text() + "# my own line\n"
+        (d / "tools/brain.py").write_text(mine)
+        self.init(d)
+        self.assertEqual((d / "tools/brain.py").read_text(), mine)
+        self.assertFalse(B.older_release(b'RELEASE = "9.0.0"\n', B.RELEASE))
+        self.assertTrue(B.older_release(b'RELEASE = "1.7.9"\n', "1.8.0"))
+        self.assertFalse(B.older_release(b'no release line', "1.8.0"))

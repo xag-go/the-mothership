@@ -198,7 +198,7 @@ import time
 import urllib.parse
 
 VERSION = "1"
-RELEASE = "1.8.0"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.1"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -546,6 +546,21 @@ def dump_json(d):
 
 
 # ---------------------------------------------------------------- install
+def release_of(data):
+    """The RELEASE = "x.y.z" line of a brain.py (bytes), or None."""
+    m = re.search(rb'^RELEASE = "([0-9.]+)"', data, re.M)
+    return m.group(1).decode() if m else None
+
+
+def older_release(data, new):
+    """True when DATA is a brain.py whose RELEASE is older than NEW (numbers compared, not text)."""
+    r = release_of(data)
+    try:
+        return r is not None and tuple(map(int, r.split("."))) < tuple(map(int, new.split(".")))
+    except ValueError:
+        return False
+
+
 class Installer:
     def __init__(self, target):
         self.d = pathlib.Path(target).resolve()
@@ -652,6 +667,17 @@ class Installer:
                     and sha(cur) == created[rel] and cur != src.read_bytes():
                 shutil.copy2(src, dst); created[rel] = sha(dst.read_bytes())   # upgrade a file you never changed
                 self.log.append(f"updated {rel}")
+                continue
+            if rel == "tools/brain.py" and cur is not None and cur != src.read_bytes() \
+                    and older_release(cur, RELEASE):
+                # the program itself, copied in by hand at an older release (its hash was never recorded): it is
+                # ours, not your edit. The old copy is kept under .brain/backups/ in case you had changed it.
+                old_rel = release_of(cur)
+                bak = self.p(f".brain/backups/brain.py.{old_rel}.{int(time.time())}")
+                bak.parent.mkdir(parents=True, exist_ok=True)
+                bak.write_bytes(cur)
+                shutil.copy2(src, dst); created[rel] = sha(dst.read_bytes())
+                self.log.append(f"updated {rel} (an older release {old_rel} was there; old copy: {os.path.relpath(bak, self.p(''))})")
                 continue
             if dst.exists():
                 if rel in created and cur is not None and cur == src.read_bytes():

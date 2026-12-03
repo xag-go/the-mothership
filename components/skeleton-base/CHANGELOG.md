@@ -2,6 +2,12 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.1 - 2026-12-03
+
+- `init` upgrades a `tools/brain.py` that is an older release of the program copied in by hand (its hash was never
+  recorded, so it looked like your edit and was kept). The old copy goes to `.brain/backups/brain.py.<release>.<time>`.
+  A brain.py of the same or a newer release with your edits is still kept.
+
 ## v1.8.0 - 2026-12-02
 Every piece of work has one plan, and its state is visible and kept current.
 - New `templates/plan.md`: frontmatter (status todo|doing|waiting|done|dropped, owner, project, started, updated,
