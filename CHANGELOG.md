@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.25 (2026-12-04)
+
+- `update` also enables the timers of a base that keeps its units in `ops/systemd` (pinned): before, only the
+  watcher was enabled there and the new review timer stayed off.
+
 ## v1.2.24 (2026-12-03)
 
 - Skeleton Base 1.8.4 `4a89dee`: `search --transcripts` searches the AI tools' transcripts (read-only); a

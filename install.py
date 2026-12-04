@@ -33,7 +33,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.24"
+VERSION = "1.2.25"
 ROOT = Path(__file__).resolve().parent
 LOCK = "components.lock"
 STATE = ".mothership.json"
@@ -1496,7 +1496,9 @@ class Mothership:
             return
         units = WATCH_UNITS if flags == ["--watch"] else TIMER_UNITS
         # enable what this base's connect wrote (an older vendored base writes no tidy timer)
-        units = [u for u in units if (home() / UNIT_DIR / u).is_file()] or units[:1]
+        # a base with pinned units keeps them in its ops/systemd, not in ~/.config/systemd/user (1.2.25)
+        units = [u for u in units if (home() / UNIT_DIR / u).is_file() or (base / PINNED_UNITS / u).is_file()] \
+            or units[:1]
         sd = self.st["systemd"]
         sd["units"] = sorted(set(sd["units"]) | set(units))
         cmd = "systemctl --user daemon-reload && systemctl --user enable --now " + " ".join(units)
