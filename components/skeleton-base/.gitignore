@@ -1,4 +1,4 @@
-# base-folder:start v2
+# base-folder:start v3
 # secrets: never in the base
 .env
 .env.*

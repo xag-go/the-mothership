@@ -205,8 +205,8 @@ import sys
 import time
 import urllib.parse
 
-VERSION = "2"
-RELEASE = "1.8.6"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+VERSION = "3"
+RELEASE = "1.8.8"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -239,7 +239,7 @@ FILES = ["README.md", "SECURITY.md", "hot.md", "wiki/index.md", "wiki/log.md", "
          "maps/README.md", "maps/start-here.canvas",
          "templates/person.md", "templates/client.md", "templates/project.md", "templates/decision.md",
          "templates/daily.md", "templates/source.md", "templates/card.md", "templates/plan.md",
-         "templates/memory-note.md",
+         "templates/memory-note.md", "templates/README.md", "tools/README.md",
          "skills/base-ingest/SKILL.md", "skills/base-lint/SKILL.md", "tools/brain.py", ".stignore",
          "engines/README.md", "projects/README.md"]
 
@@ -1321,12 +1321,12 @@ def raw_files(root):
     r = root / "raw"
     if not r.is_dir():
         return []
-    return sorted(p for p in r.rglob("*") if p.is_file() and not p.name.startswith("."))
+    return sorted(p for p in r.rglob("*") if p.is_file() and not p.name.startswith(".") and p.name != "README.md")
 
 
 def wiki_pages(root):
     w = root / "wiki"
-    return sorted(w.rglob("*.md")) if w.is_dir() else []
+    return sorted(p for p in w.rglob("*.md") if p.name != "README.md") if w.is_dir() else []
 
 
 def board_cards(root):
@@ -1336,7 +1336,7 @@ def board_cards(root):
 
 def roles(root):
     a = root / "agents"
-    return {p.stem for p in a.glob("*.md")} if a.is_dir() else set()
+    return {p.stem for p in a.glob("*.md") if p.name != "README.md"} if a.is_dir() else set()
 
 
 ENGINE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -1635,9 +1635,11 @@ def lint(root):
         if not re.match(r"^\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9\-]*$", c.stem):
             errs.append(f"{rel(c, root)}: card name must be YYYY-MM-DD-slug.md")
         if tasks_external and fm.get("status") in ("todo", "doing", "waiting") and DATE.match(fm.get("updated") or "") \
-                and DATE.match(since) and fm["updated"] > since:
+                and DATE.match(since) and fm["updated"] >= since \
+                and not re.search(r"^Moved to ", t, re.M):
             errs.append(f"{rel(c, root)}: tasks live outside board/ in this base (.brain/layout.json tasks_home); "
-                        f"a card updated after {since} must not be open there")
+                        f"a card updated on or after {since} must not be open there "
+                        "(or say `Moved to ...` on a line of its own)")
         if fm.get("status") == "doing" and fm.get("updated") and DATE.match(fm["updated"]):
             age = (dt.date.fromisoformat(today()) - dt.date.fromisoformat(fm["updated"])).days
             if age > 14:
@@ -1678,6 +1680,7 @@ def lint(root):
             errs.append(f"{rel(sk, root)}: 'description' missing or over 1024 characters")
 
     warns += duplicate_facts(root, texts)
+    warns += [t for l, t in structure_rows(root) if l == "WARN"]       # 1.8.7: guards (INFO rows are doctor-only)
     for w in warns:
         print("warning:", w, file=sys.stderr)
     for e in errs:
@@ -4315,7 +4318,7 @@ def harnesses_text():
 
 
 # ---------------------------------------------------------------- connect (pointer blocks, hooks, timer)
-CONNECT_VERSION = "2"
+CONNECT_VERSION = "3"
 SKILL_SKIP_DIRS = {"venv", "node_modules", "__pycache__"}      # 1.8.6: not copied by connect (dot-dirs neither)
 SKILL_FILE_MAX = 2 * 1024 * 1024                       # connect copies a skill folder file up to this size (1.8.5)
 CONNECT_FILES = ((".claude", "CLAUDE.md"), (".codex", "AGENTS.md"), (".gemini", "GEMINI.md"))   # + AUTO_TOOLS
@@ -4378,6 +4381,8 @@ def pointer_body(base):
   that form) and add one line to `{b}/progress/agents.log` with your file tools.
 - "Remember ..." from the user is durable knowledge: write it in the base first, then a short copy in your own
   memory; both should have it. Never only in your own memory.
+- One fact = one page: before saving, search the base; if a page already holds it, update that page and link to it.
+- Facts first: the base gets the fact first; a tool memory or fact store keeps only a short copy that names the home page.
 - A fact or rule you save says how you checked it: `(checked: <how>, <date>)`, or `(not confirmed)`; note format in `templates/memory-note.md`.
 
 ## New projects and files
@@ -6463,7 +6468,9 @@ class Connector:
         self.skill_skipped = set()
         texts = {r: t for root in roots for r, t in self.skill_texts(root, base=root not in shared).items()}
         if self.skill_skipped:
-            self.log.append(f"skills: {len(self.skill_skipped)} file(s) not copied (binary or over 2 MB)")
+            sk = sorted(self.skill_skipped)
+            self.log.append(f"skills: {len(sk)} file(s) not copied (binary or over 2 MB): " + ", ".join(sk[:10])
+                            + (f" ... and {len(sk) - 10} more" if len(sk) > 10 else ""))
         if any(root in shared for root in roots):
             self.log.append("Hermes reads the base's skills from its skills.external_dirs: only base-home is "
                             "installed in its skills folder")
@@ -12655,6 +12662,7 @@ def doctor(base, strict=False):
     rows += dangling_rows(base, home)                  # 1.7.7: dead links inside engines/
     rows += doctor_pages(base)                         # 1.7.7: a root page that shadows a wiki page
     rows += doctor_layout(base, home)                  # 1.7.7: stale outside.json lines, empty layout folders
+    rows += structure_rows(base)                       # 1.8.7: non-plan files in plans/, unmapped folders, guide markers
     rows += doctor_plans(base)                         # 1.8.0: plans, hot.md size, projects with no plan, unknown folders
     rows.append(prune_preview_row(base, home))
     rows += vault_rows(base)
@@ -12960,7 +12968,7 @@ GUIDE_PAGES = (("dashboard", "goals, projects by status, decisions and what wait
                ("glossary", "the words used here"), ("secrets", "where each secret file is (never its contents)"),
                ("unsorted", "memories that no page fitted yet"))
 GUIDE_FOLDERS = (("plans", "plans for work on the base itself (finished ones in plans/done/)"), ("research", "studies and collected material"),
-                 ("sources", "raw material saved for later"),
+                 ("sources", "material another kit saved (the originals of this base are in raw/)"),
                  ("data", "heavy data: stays on this computer"), ("apps", "toolchains and programs"),
                  ("ops", "server scripts and service units"), ("runs", "output of runs"),
                  ("scratch", "throwaway work"), ("backups", "local backups (old ones go after 30 days)"),
@@ -13674,6 +13682,9 @@ def doctor_plans(base):
         if p["kind"] != "done" and p["status"] == "unknown":
             rows.append(("WARN", f"plan {p['path']} has no status: add `status: todo|doing|waiting|done|dropped` to "
                                  "its frontmatter (template: templates/plan.md)"))
+        if p["kind"] != "done" and p["status"] not in PLAN_STATUSES + ("unknown",):
+            rows.append(("WARN", f"plan {p['path']} has status `{p['status']}`: use todo|doing|waiting|done|dropped "
+                                 "(template: templates/plan.md)"))
         if p["status"] == "doing":
             try:
                 age = (dt.date.fromisoformat(today()) - dt.date.fromisoformat(p["updated"])).days
@@ -13727,6 +13738,72 @@ def layout_extra(base):
         return set()
     return {x["path"].strip("/") for x in d.get("extra_top", []) or []
             if isinstance(x, dict) and isinstance(x.get("path"), str) and str(x.get("reason", "")).strip()}
+
+
+def layout_list(base, key):
+    """The list of strings under KEY in .brain/layout.json (1.8.7: plans_keep, wiki_dirs); empty when missing."""
+    try:
+        d = json.loads(read(pathlib.Path(base) / ".brain/layout.json") or "{}")
+    except ValueError:
+        return set()
+    v = d.get(key) if isinstance(d, dict) else None
+    return {x.strip("/") for x in v if isinstance(x, str) and x.strip("/")} if isinstance(v, list) else set()
+
+
+WIKI_DIRS_DEFAULT = {"me", "clients", "people", "projects", "decisions", "concepts", "daily", "sops", "weekly"}
+NOW_HEAD = re.compile(r"^#{1,2}\s+(?:[^\n]*?\s)?NOW\b", re.M)
+
+
+def plan_slug(name):
+    n = pathlib.Path(name).stem if name.endswith(".md") else name
+    return re.sub(r"^(?:plan-)?(?:\d{4}-\d{2}-\d{2}-)?", "", n, flags=re.I).lower()
+
+
+def structure_rows(base):
+    """[(level, text)] 1.8.7 guards, cheap and read-only: a plans/ top file that is not a plan (WARN), a plans/ folder
+    that matches no plan, a wiki/ folder the map page does not name (INFO), a map page without its base-guide markers
+    (WARN). plans_keep and wiki_dirs in .brain/layout.json name what the owner keeps on purpose."""
+    base, rows = pathlib.Path(base), []
+    pl = base / "plans"
+    if pl.is_dir():
+        keep = layout_list(base, "plans_keep")
+        slugs = []
+        for p in sorted(pl.glob("*.md")):
+            if not p.is_file() or p.name.lower() == "readme.md" or p.name in keep or p.stem in keep:
+                continue
+            t = read(p) or ""
+            fm = frontmatter(t) or {}
+            if not fm.get("status") or not NOW_HEAD.search(t):
+                rows.append(("WARN", f"plans/{p.name} is not a plan (a plan has `status:` and a `## NOW` block): move it, or list it "
+                                     "in .brain/layout.json plans_keep"))
+            else:
+                slugs.append(plan_slug(p.name))
+        for f in sorted(x for x in pl.iterdir() if x.is_file() and x.suffix.lower() != ".md"
+                        and not x.name.startswith(".") and x.name.lower() not in ("readme", "readme.txt")
+                        and x.name not in keep and x.stem not in keep):
+            rows.append(("INFO", f"plans/{f.name} is not a Markdown plan: move it, or list it in .brain/layout.json plans_keep"))
+        for d in sorted(x for x in pl.iterdir() if x.is_dir() and not x.name.startswith(".")):
+            s = plan_slug(d.name)
+            if d.name == "done" or d.name in keep or any(
+                    a == s or a.startswith(s + "-") or s.startswith(a + "-") for a in slugs):
+                continue
+            rows.append(("INFO", f"plans/{d.name}/ matches no plan (done plans go to plans/done/): move it, or list it "
+                                 "in .brain/layout.json plans_keep"))
+    guide = read(base / "wiki/how-this-base-works.md")
+    wk = base / "wiki"
+    if wk.is_dir() and guide is not None:
+        ok = WIKI_DIRS_DEFAULT | layout_list(base, "wiki_dirs")
+        for d in sorted(x for x in wk.iterdir() if x.is_dir() and not x.name.startswith(".")):
+            n = re.escape(d.name)
+            listed = re.search(r"`(?:wiki/)?" + n + r"/`|(?<![\w/-])wiki/" + n + r"/(?![\w-])"
+                               r"|^[ \t]*(?:[-*]|\|)?[ \t]*\**" + n + r"/(?![\w-])", guide, re.M)
+            if d.name not in ok and not listed:
+                rows.append(("INFO", f"wiki/{d.name}/ is not named on wiki/how-this-base-works.md: add it there, or list "
+                                     "it in .brain/layout.json wiki_dirs"))
+    if guide is not None and (GUIDE_START not in guide or GUIDE_END not in guide):
+        rows.append(("WARN", "wiki/how-this-base-works.md has no base-guide markers "
+                             f"({GUIDE_START} ... {GUIDE_END}): the folder list cannot be filled; put them back"))
+    return rows
 
 
 def layout_tasks_home(base):

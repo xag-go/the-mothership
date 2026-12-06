@@ -12,15 +12,15 @@
       "version": "6"
     },
     "skeleton-base": {
-      "commit": "45a34d0930901523e390ece69fb7e9cf9a497848",
+      "commit": "f9c9524e8d80e878a72a78d12d91f2e1f30c4b26",
       "excluded": [],
-      "files": 58,
+      "files": 60,
       "manifest": "components/skeleton-base.manifest",
-      "manifest_sha256": "47b9129db1011c509ceb520246a675f1c2050a67294826d16ad77f6ae70e046e",
+      "manifest_sha256": "4fe2135e1944d6d9f4a531911db088e94da9adcc9ed68d99eec8a87b162cf797",
       "path": "components/skeleton-base",
       "repo": "https://github.com/<owner>/skeleton-base",
       "vendored_from": "local",
-      "version": "1.8.6"
+      "version": "1.8.8"
     }
   },
   "lock_version": 1

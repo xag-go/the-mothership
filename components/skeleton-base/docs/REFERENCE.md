@@ -284,7 +284,7 @@ python3 tools/brain.py connect --print    # only print the pointer block (for a 
 
 For the current user, `connect`:
 - finds every installed tool it knows (the table below) and writes a marked pointer block
-  (`<!-- base-folder:start v2 -->` ... `<!-- base-folder:end -->`) into ONE global rules file that tool loads in
+  (`<!-- base-folder:start v3 -->` ... `<!-- base-folder:end -->`) into ONE global rules file that tool loads in
   every session. It says where the base is, to read `hot.md` then `wiki/index.md` only when owner context is
   needed (never for plain coding), never to edit `raw/`, and the Saving knowledge rule. An older block is replaced
   in place; all other text stays byte-identical. Where a tool has a rules folder, the block gets its own file

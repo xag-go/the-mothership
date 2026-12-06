@@ -2,6 +2,36 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.8 - 2026-12-06
+
+Fixes after an outside review of 1.8.7. The new checks still only warn; nothing is moved or deleted.
+- `plans_keep` now only silences the structure warnings. A file kept there still shows in `wiki/plans.md` and `plans`,
+  so a handoff with pending work is never hidden.
+- A plan whose `status:` is not one of `todo`, `doing`, `waiting`, `done`, `dropped` gets a warning in `doctor`.
+- A file in `plans/` that is not Markdown gets an info line (except `README` and what `plans_keep` lists).
+- A `wiki/` folder counts as named only when the map page lists it as a folder (`wiki/name/`, `` `name/` `` or a list
+  or table line starting with `name/`), not when the word appears anywhere.
+- With `tasks_home: external`, an open card dated on the `tasks_home_since` day also counts as an error, unless a line
+  of its body starts with `Moved to `.
+- `connect` now lists the paths of the skill files it could not copy (binary or over 2 MB), up to 10.
+
+## v1.8.7 - 2026-12-06
+
+One fact, one page, and guards that keep the folders tidy. All new checks only warn; nothing is moved or deleted.
+- The rules `connect` writes into each tool's rules file now say two more things: one fact = one page (search the base
+  first; if a page holds the fact, update it and link to it), and facts go to the base first (a tool memory keeps only
+  a short copy that names the home page).
+- The AGENTS.md "Board" section says it applies unless `.brain/layout.json` sets `tasks_home: external`. The rules
+  block is now version 3 (`update` replaces the old block).
+- `lint` and `doctor` warn when a top file in `plans/` is not a plan (no `status:` and no `## NOW`), and when the
+  `how-this-base-works.md` page has lost its `base-guide` markers. `doctor` also hints at a `plans/` folder that matches
+  no plan, and at a new `wiki/` folder the map page does not name.
+- New optional lists in `.brain/layout.json`: `plans_keep` (files or folders in `plans/` kept on purpose, for example a
+  weekly prompt) and `wiki_dirs` (wiki folders kept on purpose).
+- `raw/`, `wiki/` and `agents/` may now hold a `README.md`: the checks skip it.
+- `templates/README.md` and `tools/README.md` ship with the product, so `update` does not treat them as foreign.
+- The folder list on the map page no longer calls `sources/` "raw material saved for later" (originals live in `raw/`).
+
 ## v1.8.6 - 2026-12-06
 
 Fixes after an outside review of 1.8.5.

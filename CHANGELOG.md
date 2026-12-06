@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.28 (2026-12-06)
+- Vendors Skeleton Base 1.8.8 (f9c9524; 1.8.7 + 1.8.8): the rules written into each tool say "one fact = one page" and "the base
+  first, tool memory only a short copy"; the Board section is optional (`tasks_home: external`); new checks for
+  plans/ (a plan needs a status and a NOW block; `plans_keep` for files kept on purpose), wiki/ folders not on the
+  map page, and the map page markers; README.md allowed in raw/, wiki/ and agents/. 1.8.8: `plans_keep` only silences
+  warnings (kept files stay in the plan list), plan status must be a template value, connect lists skipped skill files.
+
 ## v1.2.27 (2026-12-06)
 - Vendors Skeleton Base 1.8.6 (45a34d0): the weekly review no longer writes the old wiki/log.md; `connect` skips
   .venv, node_modules and binary files and says how many it left out; a base can say its tasks live elsewhere

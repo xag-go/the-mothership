@@ -1,4 +1,4 @@
-<!-- base-folder:start v2 -->
+<!-- base-folder:start v3 -->
 # Skeleton Base: rules for every agent
 
 This folder is a personal knowledge base (a "second brain"). Plain Markdown files, readable by any tool.
@@ -58,6 +58,8 @@ Durable knowledge (facts, decisions, people, clients, project status) is saved i
   `wiki/unsorted.md`); `brain.py tidy` merges those lines into the prose when enough are waiting.
 
 ## Board
+- This section applies unless `.brain/layout.json` sets `tasks_home: external`: then tasks live outside `board/`, as
+  this base's own notes in AGENTS say.
 - `board/` holds tasks: one card = one `.md` file named `YYYY-MM-DD-slug.md`.
 - Card frontmatter: `title`, `status` (todo | doing | waiting | done), `owner` (`me` or a role from `agents/`), `project` (`none` or a page in `wiki/projects/`), `due` (optional), `updated`, `scope`.
 - Change a card by editing its frontmatter. Done cards stay. `hot.md` lists only the 3-5 cards that matter now.
