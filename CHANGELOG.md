@@ -1,7 +1,7 @@
 # Changelog
 
 ## v1.2.27 (2026-12-06)
-- Vendors Skeleton Base 1.8.6 (d091c78): the weekly review no longer writes the old wiki/log.md; `connect` skips
+- Vendors Skeleton Base 1.8.6 (45a34d0): the weekly review no longer writes the old wiki/log.md; `connect` skips
   .venv, node_modules and binary files and says how many it left out; a base can say its tasks live elsewhere
   (`tasks_home: external` in .brain/layout.json) and then lint stops new board cards; the review marks an old page
   as seen only after a good run.

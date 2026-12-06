@@ -1262,6 +1262,11 @@ class WatchBase(HomeBase):
 class WatchTests(WatchBase):
     def test_write_and_atomic_rename_collected_fast_then_index_map_commit(self):
         self.make_stores()
+        # The weekly review (wiki/weekly, guide and hot blocks) is written on Sunday mornings once per ISO week. Record
+        # this week as done before the first commit so the test does not depend on the weekday.
+        _, label = B.weekly_week(dt.datetime.now())
+        (self.base / ".brain" / "backups").mkdir(parents=True, exist_ok=True)
+        (self.base / ".brain" / "backups" / "weekly.json").write_text(json.dumps({"last": label}) + "\n")
         self.git("init", "-q"); self.git("add", "-A")
         self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "base")
         self.start()
@@ -5115,7 +5120,11 @@ open(a[a.index("--report-path") + 1], "w").write(json.dumps(out))
         # the watcher pass: nothing is due, so no new scan request; a forced sync-scan asks again, after gitleaks
         n = len(self.reqs)
         self.b("watch", "--once")
-        self.assertEqual(len(self.reqs), n)
+        # On Sundays the weekly review runs doctor(), which only READS the folder settings (GET). The check is that no
+        # scan is requested (no POST), whatever the weekday.
+        self.assertEqual([(m, p.split("?")[0]) for m, p, _ in self.reqs[n:] if m != "GET"], [], self.reqs[n:])
+        self.assertTrue(all(p.startswith("/rest/config/folders/") for m, p, _ in self.reqs[n:]), self.reqs[n:])
+        n = len(self.reqs)
         self.b("engine", "sync-scan", "--force")
         ev = self.events.read_text().splitlines()
         self.assertEqual((ev[-2], ev[-1].split()[0]), ("gitleaks", "scan"), ev)
@@ -8293,7 +8302,8 @@ class NoDupTests(HomeBase):
         review = [("conflict", "wiki/me/a.md", "- Language: French", "- Language: English"),
                   ("duplicate", "wiki/me/b.md", "- Name: Alex", "- Name: Alex")]
         c = m.Connector(self.base)
-        card = c.review_card(self.home / "USER.md", "wiki/me", review)
+        with mock.patch.dict(os.environ, {"BRAIN_TODAY": "2026-12-06"}):   # pin the day: the card is dated today
+            card = c.review_card(self.home / "USER.md", "wiki/me", review)
         self.assertEqual(card, "board/2026-12-06-review-frugal-user-import.md", "default: unchanged")
         self.assertTrue((self.base / card).is_file())
         (self.base / card).unlink()
