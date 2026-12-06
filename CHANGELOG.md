@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.26 (2026-12-06)
+- Vendors Skeleton Base 1.8.5 (e71fd6d): one home per kind of information and one page per fact (rule in the
+  AGENTS.md block, v2); `progress/agents.log` is the one change log (`wiki/log.md` = history); `lint` warns about the
+  same sentence on two pages; the weekly review also checks the oldest `wiki/me` pages; `connect` copies whole skill
+  folders (no .git, no file over 2 MB).
+
 ## v1.2.25 (2026-12-04)
 
 - `update` also enables the timers of a base that keeps its units in `ops/systemd` (pinned): before, only the

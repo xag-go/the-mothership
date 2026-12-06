@@ -549,7 +549,7 @@ class InitTests(Base):
                          {"context": {"fileName": ["AGENTS.md", "GEMINI.md"]}})
         self.assertEqual((d / "AGENTS.md").read_text(), (REPO / "AGENTS.md").read_text())
         k = json.loads((d / ".kits.json").read_text())
-        self.assertEqual(k["kits"]["base-folder"]["version"], "1")
+        self.assertEqual(k["kits"]["base-folder"]["version"], "2")
         self.assertEqual(k["slots"], BASE_SLOTS)
         self.assertEqual(self.brain(d, "check").returncode, 0)
 
@@ -571,7 +571,7 @@ class InitTests(Base):
         self.init(d)
         a = (d / "AGENTS.md").read_text()
         self.assertTrue(a.startswith(user_agents))
-        self.assertEqual(a.count("<!-- base-folder:start v1 -->"), 1)
+        self.assertEqual(a.count("<!-- base-folder:start v2 -->"), 1)
         c = (d / "CLAUDE.md").read_text()
         self.assertTrue(c.startswith(user_claude))
         self.assertIn("\n@AGENTS.md\n", c)
@@ -614,7 +614,7 @@ class InitTests(Base):
         k["kits"]["base-folder"]["created"]["tools/brain.py"] = hashlib.sha256(old_tool.encode()).hexdigest()
         (d / ".kits.json").write_text(json.dumps(k, indent=2) + "\n")
         a = (d / "AGENTS.md").read_text()
-        (d / "AGENTS.md").write_text(a.replace("start v1 -->", "start v0 -->").replace("# Skeleton Base", "# Old"))
+        (d / "AGENTS.md").write_text(a.replace("start v2 -->", "start v0 -->").replace("# Skeleton Base", "# Old"))
         self.init(d)
         self.assertEqual((d / "tools/brain.py").read_bytes(), BRAIN.read_bytes())
         self.assertEqual((d / "templates/card.md").read_text(), "my own card template\n")
@@ -4394,7 +4394,7 @@ class EverythingInBaseTests(ToolHome):
         (d / ".stignore").write_text("// mine\n.git\n")
         self.init(d)
         t = (d / ".stignore").read_text()
-        self.assertTrue(t.startswith("// base-folder:start v1\n"), t[:80])     # first match wins: block on top
+        self.assertTrue(t.startswith("// base-folder:start v2\n"), t[:80])     # first match wins: block on top
         self.assertTrue(t.endswith("// base-folder:end\n// mine\n.git\n"))
         self.assertIn("/engines\n", t)
         self.init(d)
@@ -4407,7 +4407,7 @@ class EverythingInBaseTests(ToolHome):
         gi, st = (REPO / ".gitignore").read_text(), (REPO / ".stignore").read_text()
         self.assertIn(B.gitignore_layout() + "\n# base-folder:end", gi)
         notes = B.stignore_layout({B.SYNC_NOTES: ["notes"]})            # the shipped template is the notes scope
-        self.assertIn("// base-folder:start v1\n" + notes + "\n// base-folder:end", st)
+        self.assertIn("// base-folder:start v2\n" + notes + "\n// base-folder:end", st)
         r = self.ok_env("layout", "--print")
         self.assertEqual(r.stdout, B.gitignore_layout() + "\n\n" + notes + "\n")
 
@@ -7001,7 +7001,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.4")
+        self.assertEqual(B.RELEASE, "1.8.5")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8052,6 +8052,7 @@ class ReviewTests(FileBase):
         body = "\n".join(f"- Line {i}: Project Alpha keeps its notes in plain text, as the owner set it up." for i in range(12))
         self.write(self.base / "wiki", "projects/project-alpha.md", PAGE.format(
             t="Project Alpha", s="notes", b=body).replace("updated: 2026-11-11", "updated: 2026-12-02"))
+        [f.unlink() for f in (self.base / "wiki/me").glob("*.md")]     # 1.8.5: an old me page is also picked; these tests are about the recent one
         self.ok("index")
         (self.home / ".claude/projects/-x").mkdir(parents=True)
         self.transcript = self.home / ".claude/projects/-x/s.jsonl"
@@ -8120,3 +8121,152 @@ class ReviewTests(FileBase):
         self.assertIn(f"review --base {self.base} --quiet", u[f".config/systemd/user/{B.REVIEW_UNIT}.service"])
 
 
+
+
+# ---------------------------------------------------------------- 1.8.5: one home per kind, one page per fact
+class NoDupTests(HomeBase):
+    def brain_module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("brain_under_test_185", BRAIN)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_release_and_changelog(self):
+        self.assertEqual(B.RELEASE, "1.8.5")
+        self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
+
+    def test_agents_block_has_one_home_rule_and_one_change_log(self):
+        a = (REPO / "AGENTS.md").read_text()
+        self.assertTrue(a.startswith("<!-- base-folder:start v2 -->"))
+        self.assertEqual(B.VERSION, "2")
+        for k in ("One home per kind", "wiki/projects", "wiki/me", "wiki/decisions", "plans/", "progress/agents.log",
+                  "board/", "[[page]]", "grep its old value"):
+            self.assertIn(k, a)
+        self.assertIn("log the change in `progress/agents.log`", a)
+        self.assertNotIn("log the change in `wiki/log.md`", a)
+        self.assertEqual((self.base / "AGENTS.md").read_text(), a)
+        self.assertLess(len(a.encode()), 24 * 1024)
+
+    def test_mcp_recent_shows_agents_log_else_wiki_log(self):
+        self.write(self.base, "progress/agents.log", "".join(f"2026-12-0{i} | x | agentlog-line-{i}\n" for i in range(1, 6)))
+        self.write(self.base, "wiki/log.md", "2026-11-01 | oldlog-line\n")
+        s = McpSession(self.base)
+        self.addCleanup(lambda: s.p.poll() is None and s.p.kill())
+        s.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+        text, _ = s.tool("recent")
+        self.assertIn("agentlog-line-5", text)
+        self.assertIn("progress/agents.log (last lines)", text)
+        self.assertNotIn("oldlog-line", text)
+        (self.base / "progress/agents.log").unlink()
+        text, _ = s.tool("recent")
+        self.assertIn("oldlog-line", text)
+        self.assertIn("wiki/log.md (last lines)", text)
+        s.close()
+
+    def lint_text(self):
+        import io, contextlib
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = B.lint(self.base)
+        return rc, err.getvalue()
+
+    def test_lint_warns_on_same_sentence_on_two_pages(self):
+        fact = "The owner pays the monthly hosting bill on the first working day of every single month."
+        self.write(self.base, "wiki/projects/aa.md", PAGE.format(t="Aa", s="x", b=f"- {fact}\n- Short one here.\n\nSee [[bb]] [[cc]]."))
+        self.write(self.base, "wiki/projects/bb.md", PAGE.format(t="Bb", s="x", b=f"{fact.upper()}\n\nSee [[aa]] [[cc]]."))
+        self.write(self.base, "wiki/projects/cc.md", PAGE.format(
+            t="Cc", s="x", b=f"> \"{fact}\" - raw/x.md\n\n```\n{fact}\n```\n\nShort one here. See [[aa]] [[bb]]."))
+        self.write(self.base, "wiki/log.md", f"{fact}\n")
+        self.write(self.base, "wiki/sessions.md", PAGE.format(t="Sessions", s="x", b=fact))
+        self.write(self.base, "wiki/gen.md", PAGE.format(t="Gen", s="tools/brain.py", b=fact + "\n\n[[aa]]"))
+        self.ok("index")
+        rc, err = self.lint_text()
+        dups = [l for l in err.splitlines() if "duplicate facts on" in l]
+        self.assertEqual(len(dups), 1, err)
+        self.assertIn("wiki/projects/aa.md", dups[0])
+        self.assertIn("wiki/projects/bb.md", dups[0])
+        self.assertNotIn("cc.md", dups[0], "quote and code lines are skipped")
+        self.assertNotIn("gen.md", dups[0])
+        self.assertIn("1 sentence(s), e.g. \"the owner pays the monthly hosting", dups[0])
+        self.assertTrue(dups[0].startswith("warning:"))
+
+    def test_lint_dup_output_is_capped_by_page_pair(self):
+        names = [f"p{i}" for i in range(7)]  # 7 pages = 21 pairs, one shared sentence per pair
+        bodies = {n: [] for n in names}
+        for i in range(7):
+            for j in range(i + 1, 7):
+                s = f"Pair number {i} and {j} shares this plain sentence about the owner and the base folder."
+                bodies[names[i]].append(s)
+                bodies[names[j]].append(s)
+        for n in names:
+            self.write(self.base, f"wiki/projects/{n}.md", PAGE.format(t=n, s="x", b="\n".join(bodies[n]) + "\n\n[[p0]]"))
+        self.ok("index")
+        _, err = self.lint_text()
+        lines = [l for l in err.splitlines() if "duplicate facts on" in l]
+        self.assertEqual(len(lines), 20)
+        self.assertIn("... and 1 more page pair(s)", err)
+        self.assertIn("21 duplicate sentence(s) on 21 page pair(s) in all", err)
+
+    def test_pair_grouping_counts_sentences_per_pair(self):
+        m = self.brain_module()
+        s1 = "Shared sentence one says the owner pays the hosting bill every single month on time."
+        s2 = "Shared sentence two says the owner keeps the backup copy in the vault for safety."
+        texts = {
+            self.base / "wiki/projects/aa.md": PAGE.format(t="Aa", s="x", b=f"{s1}\n{s2}"),
+            self.base / "wiki/projects/bb.md": PAGE.format(t="Bb", s="x", b=f"{s1}\n{s2}"),
+            self.base / "wiki/projects/cc.md": PAGE.format(t="Cc", s="x", b=s1),
+        }
+        rows, sentences = m.dup_pairs(self.base, texts)
+        self.assertEqual(sentences, 2)
+        self.assertEqual([(a, b, n) for a, b, n, _ in rows], [
+            ("wiki/projects/aa.md", "wiki/projects/bb.md", 2),
+            ("wiki/projects/aa.md", "wiki/projects/cc.md", 1),
+            ("wiki/projects/bb.md", "wiki/projects/cc.md", 1),
+        ])
+        lines = m.duplicate_facts(self.base, texts)
+        self.assertEqual(lines[0], 'duplicate facts on wiki/projects/aa.md and wiki/projects/bb.md: 2 sentence(s), e.g. "shared sentence one says the owner pays the ..."')
+        self.assertEqual(lines[-1], "2 duplicate sentence(s) on 3 page pair(s) in all")
+
+    def test_html_and_table_lines_are_ignored_but_tags_inside_sentences_count(self):
+        m = self.brain_module()
+        fact = "The owner pays the monthly hosting bill on the first working day of every single month."
+        texts = {
+            self.base / "wiki/projects/aa.md": PAGE.format(t="Aa", s="x", b=f"<div class=\"cap\">{fact}</div>\n| {fact} | x |"),
+            self.base / "wiki/projects/bb.md": PAGE.format(t="Bb", s="x", b=f"<svg viewBox=\"0 0 1 1\">\n<text x=\"1\">{fact}</text>"),
+        }
+        self.assertEqual(m.duplicate_facts(self.base, texts), [])
+        texts[self.base / "wiki/projects/cc.md"] = PAGE.format(t="Cc", s="x", b=f"The owner <b>pays</b> the monthly hosting bill on the first working day of every single month.")
+        texts[self.base / "wiki/projects/aa.md"] = PAGE.format(t="Aa", s="x", b=fact)
+        rows, _ = m.dup_pairs(self.base, texts)
+        self.assertEqual([(a, b, n) for a, b, n, _ in rows], [("wiki/projects/aa.md", "wiki/projects/cc.md", 1)])
+
+    def test_review_also_takes_oldest_me_pages_and_rotates(self):
+        m = self.brain_module()
+        for d in ("me", "projects"):
+            for f in (self.base / "wiki" / d).glob("*.md"):
+                f.unlink()
+        old = "---\ntitle: {t}\nsources: [x]\nupdated: {u}\nscope: private\n---\n\n# {t}\n\nText.\n"
+        for n, u in (("a", "2026-09-01"), ("b", "2026-10-01"), ("c", "2026-10-10"), ("d", "2026-12-01")):
+            self.write(self.base, f"wiki/me/{n}.md", old.format(t=n.upper(), u=u))
+        self.write(self.base, "wiki/projects/p.md", old.format(t="P", u="2026-12-02"))
+        sel = lambda mx, st: [r for r, _, _ in m.review_select(self.base, 7, mx, {}, st, "2026-12-06")]
+        self.assertEqual(sel(4, {}), ["wiki/projects/p.md", "wiki/me/d.md", "wiki/me/a.md", "wiki/me/b.md"])
+        self.assertEqual(sel(4, {"old_seen": ["wiki/me/a.md", "wiki/me/b.md"]}),
+                         ["wiki/projects/p.md", "wiki/me/d.md", "wiki/me/c.md"])
+        self.assertEqual(len(sel(2, {})), 2, "--max is respected")
+        self.assertIn("wiki/me/a.md", sel(4, {"old_seen": ["wiki/me/a.md", "wiki/me/b.md", "wiki/me/c.md"]}),
+                      "rotation starts again when all were seen")
+
+    def test_connect_copies_whole_skill_folder_without_git_or_big_files(self):
+        m = self.brain_module()
+        self.write(self.base, "skills/base-x/SKILL.md", "---\nname: base-x\ndescription: d\n---\n\nBody\n")
+        self.write(self.base, "skills/base-x/scripts/run.py", "print(1)\n")
+        self.write(self.base, "skills/base-x/assets/t.md", "asset\n")
+        self.write(self.base, "skills/base-x/.git/config", "x\n")
+        self.write(self.base, "skills/base-x/big.txt", "a" * (2 * 1024 * 1024 + 1))
+        out = m.Connector(self.base).skill_texts(".agents/skills")
+        self.assertIn(".agents/skills/base-x/scripts/run.py", out)
+        self.assertIn(".agents/skills/base-x/assets/t.md", out)
+        self.assertIn("Installed by Skeleton Base `connect`", out[".agents/skills/base-x/SKILL.md"])
+        self.assertFalse([k for k in out if "/.git/" in k or k.endswith("big.txt")])

@@ -2,6 +2,23 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.5 - 2026-12-06
+
+One home for each kind of information, one page for each fact.
+- The base's `AGENTS.md` block (now v2, so installs update it) has a short rule: a project's status lives in
+  `wiki/projects`, facts about you in `wiki/me`, decisions in `wiki/decisions`, plans in `plans/`, the change log in
+  `progress/agents.log`, tasks in `board/` (optional). A fact lives on one page; other pages link it with `[[page]]`;
+  when a fact changes, search for its old value and fix or link every copy.
+- `progress/agents.log` is the one change log. "New page" now says to log there. `wiki/log.md` is still created, but
+  only as the history of older bases. The MCP `recent` tool shows the last lines of `progress/agents.log` (of
+  `wiki/log.md` when there is no agents.log).
+- `lint` warns (not an error) when the same sentence of 12+ words is on two or more wiki pages. Quote lines, code blocks,
+  frontmatter, generated pages, `wiki/log.md`, `wiki/sessions.md` and `wiki/index.md` are skipped. It prints at most 20 pairs and the count.
+- `review` also checks up to 2 of the oldest `wiki/me` pages (not updated for over 21 days), a different pair each week
+  (state in `.brain/review.json`); `--max` still limits the total.
+- `connect` for tools without symlinks copies the whole skill folder (scripts, assets), not only `SKILL.md`; files over
+  2 MB and `.git` are left out.
+
 ## v1.8.4 - 2026-12-03
 
 - `search --transcripts QUERY [--days N]` searches the AI tools' own transcripts (Claude Code, Codex) read-only: nothing

@@ -205,8 +205,8 @@ import sys
 import time
 import urllib.parse
 
-VERSION = "1"
-RELEASE = "1.8.4"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+VERSION = "2"
+RELEASE = "1.8.5"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -1454,6 +1454,69 @@ def prose(t):
     return CODESPAN.sub("", FENCE.sub("", t))
 
 
+DUP_SKIP = ("wiki/log.md", "wiki/sessions.md", "wiki/index.md")
+DUP_MIN_WORDS, DUP_MAX_LINES = 12, 20
+
+
+def dup_sentences(text):
+    """{normalized sentence: first 8 words} for the prose of one page: no frontmatter, code blocks or quote lines (1.8.5)."""
+    body = text
+    if text.startswith("---\n"):
+        end = text.find("\n---", 4)
+        body = text[end + 4:] if end > 0 else text
+    out, fence = {}, False
+    for line in body.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+            continue
+        if fence or line.lstrip().startswith((">", "#", "<", "|")):  # quotes, headings, HTML/SVG markup, table rows (1.8.6)
+            continue
+        line = re.sub(r"<[^>]*>", " ", line)  # tags out, the words of a sentence stay
+        line = re.sub(r"\[\[([^\]|#]+)(?:[#|]([^\]]*))?\]\]", lambda m: m.group(2) or m.group(1), line)
+        line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
+        for sent in re.split(r"(?<=[.!?;])\s+", line):
+            words = re.sub(r"[^\w\s]|_", " ", sent.lower()).split()
+            if len(words) >= DUP_MIN_WORDS:
+                out.setdefault(" ".join(words), " ".join(words[:8]))
+    return out
+
+
+def dup_pairs(root, texts):
+    """([(page A, page B, sentence count, first 8 words)] most shared first, duplicate sentence count) (1.8.6).
+    One sentence on 3 pages counts once for each of the 3 pairs. Same skips as duplicate_facts."""
+    seen = {}
+    for p, t in sorted(texts.items(), key=lambda x: str(x[0])):
+        r = rel(p, root)
+        if r in DUP_SKIP or "brain.py" in str((frontmatter(t) or {}).get("sources", "")):
+            continue
+        for norm, start in dup_sentences(t).items():
+            seen.setdefault(norm, (start, []))[1].append(r)
+    pairs, sentences = {}, 0
+    for start, pages in seen.values():
+        if len(pages) < 2:
+            continue
+        sentences += 1
+        for i, a in enumerate(pages):
+            for b in pages[i + 1:]:
+                pairs.setdefault((a, b), [0, start])[0] += 1
+    rows = sorted(((a, b, n, s) for (a, b), (n, s) in pairs.items()), key=lambda x: (-x[2], x[0], x[1]))
+    return rows, sentences
+
+
+def duplicate_facts(root, texts):
+    """One warning per page pair that shares 12+ word sentences: a fact has ONE page, others link it (1.8.5, grouped 1.8.6).
+    Skipped: generated pages (sources name brain.py), wiki/log.md, wiki/sessions.md, wiki/index.md."""
+    rows, sentences = dup_pairs(root, texts)
+    out = []
+    for a, b, n, start in rows[:DUP_MAX_LINES]:
+        out.append(f"duplicate facts on {a} and {b}: {n} sentence(s), e.g. \"{start} ...\"")
+    if len(rows) > DUP_MAX_LINES:
+        out.append(f"... and {len(rows) - DUP_MAX_LINES} more page pair(s)")
+    if rows:
+        out.append(f"{sentences} duplicate sentence(s) on {len(rows)} page pair(s) in all")
+    return out
+
+
 def lint(root):
     errs, warns = [], []
     names, texts = {}, {}
@@ -1609,6 +1672,7 @@ def lint(root):
         if not fm.get("description") or len(fm["description"]) > 1024:
             errs.append(f"{rel(sk, root)}: 'description' missing or over 1024 characters")
 
+    warns += duplicate_facts(root, texts)
     for w in warns:
         print("warning:", w, file=sys.stderr)
     for e in errs:
@@ -3965,6 +4029,37 @@ def review_pages(base, days, now_day=None, done=None):
     return out
 
 
+REVIEW_OLD_DAYS, REVIEW_OLD_MAX = 21, 2
+
+
+def review_old_pages(base, seen, now_day=None, done=None):
+    """[(rel, text, updated)] of wiki/me pages not updated for more than 21 days, oldest first, skipping those in
+    `seen` (the rotation list in review.json); when all were seen the rotation starts again (1.8.5)."""
+    now = dt.date.fromisoformat(now_day or today())
+    allp = []
+    for p in sorted((base / "wiki" / "me").glob("*.md")):
+        t = read(p) or ""
+        try:
+            up = dt.date.fromisoformat((frontmatter(t) or {}).get("updated", ""))
+        except ValueError:
+            continue
+        if (now - up).days > REVIEW_OLD_DAYS and sha(t) not in (done or {}):
+            allp.append((rel(p, base), t, up.isoformat()))
+    allp.sort(key=lambda x: (x[2], x[0]))
+    fresh = [x for x in allp if x[0] not in set(seen or [])]
+    return fresh or allp
+
+
+def review_select(base, days, max_pages, done, st, now_day=None):
+    """The pages one review checks: recent wiki/me + wiki/projects pages, plus up to 2 of the OLDEST wiki/me pages
+    (rotating through `old_seen` in review.json), never more than max_pages in all (1.8.5)."""
+    recent = review_pages(base, days, now_day=now_day, done=done)
+    names = {x[0] for x in recent}
+    old = [x for x in review_old_pages(base, st.get("old_seen"), now_day, done) if x[0] not in names]
+    n_old = min(REVIEW_OLD_MAX, len(old), max_pages // 2 if recent else max_pages)
+    return recent[:max_pages - n_old] + old[:n_old]
+
+
 def review_words(rel_page, text):
     """The queries that name the page, each with ALL its words required (one word alone, e.g. "tools", finds
     unrelated talk): the file name words (3+ letters), then the title words (4+ letters), not stop words."""
@@ -4091,7 +4186,7 @@ def review_main(base, days=REVIEW_DAYS, max_pages=REVIEW_MAX, harness=None, mode
         print(f"review: {base} has no wiki/", file=sys.stderr); return 1
     home = home_dir()
     done = dict(review_state(base).get("done") or {})
-    pages = review_pages(base, days, done=done)[:max_pages]
+    pages = review_select(base, days, max_pages, done, review_state(base))
     if not pages:
         if not quiet:
             print(f"review: no page updated in the last {days} day(s) needs a check")
@@ -4168,6 +4263,12 @@ def review_main(base, days=REVIEW_DAYS, max_pages=REVIEW_MAX, harness=None, mode
                 clock.close()
         st = review_state(base)
         st["done"] = done
+        today_d = dt.date.fromisoformat(today())
+        seen = [r for r in st.get("old_seen") or []]
+        for r_, _t, up_ in pages:                          # old wiki/me pages taken this run: the rotation moves on (1.8.5)
+            if r_.startswith("wiki/me/") and (today_d - dt.date.fromisoformat(up_)).days > REVIEW_OLD_DAYS and r_ not in seen:
+                seen.append(r_)
+        st["old_seen"] = seen
         st["last_run"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         save_review_state(base, st)
         if checked:
@@ -4211,6 +4312,7 @@ def harnesses_text():
 
 # ---------------------------------------------------------------- connect (pointer blocks, hooks, timer)
 CONNECT_VERSION = "2"
+SKILL_FILE_MAX = 2 * 1024 * 1024                       # connect copies a skill folder file up to this size (1.8.5)
 CONNECT_FILES = ((".claude", "CLAUDE.md"), (".codex", "AGENTS.md"), (".gemini", "GEMINI.md"))   # + AUTO_TOOLS
 HOOK_EVENTS = ("SessionEnd", "PreCompact")
 FRUGAL_HOSTS = {".claude/CLAUDE.md": "claude-code", ".codex/AGENTS.md": "codex", ".gemini/GEMINI.md": "gemini",
@@ -6158,9 +6260,11 @@ class Connector:
                 f"(`cd {shq(b)}` first, or use `python3 {shq(b + '/tools/brain.py')}`).\n")
         for sk in sorted((self.base / "skills").glob("*/SKILL.md")) if base else []:
             for f in sorted(sk.parent.rglob("*")):
-                if not f.is_file():
+                if not f.is_file() or ".git" in f.relative_to(sk.parent).parts:
                     continue
                 try:
+                    if f.stat().st_size > SKILL_FILE_MAX:      # 1.8.5: whole folder is copied, big files are not
+                        continue
                     t = f.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
                     continue
@@ -8206,7 +8310,7 @@ class McpServer:
         s = lambda **p: {"type": "object", "properties": p, "additionalProperties": False}
         out = [
             {"name": "recent", "title": "What matters now",
-             "description": "The base's hot.md (what matters now) and the last lines of wiki/log.md. Read it first.",
+             "description": "The base's hot.md (what matters now) and the last lines of progress/agents.log (the change log). Read it first.",
              "inputSchema": s(), "annotations": {"readOnlyHint": True}},
             {"name": "search", "title": "Search the base",
              "description": "Full-text search over the wiki pages, board cards, hot.md and raw text files. Returns "
@@ -8275,10 +8379,13 @@ class McpServer:
     def t_recent(self, a):
         hot = self.base / "hot.md"
         out = "# hot.md\n\n" + (self.text_of(hot) if hot.is_file() else "(no hot.md)")
-        log = read(self.base / "wiki" / "log.md")
+        name = "progress/agents.log"                       # the ONE change log (1.8.5); wiki/log.md only for old bases
+        log = read(self.base / name)
+        if not log:
+            name, log = "wiki/log.md", read(self.base / "wiki" / "log.md")
         if log:
             tail = [l for l in log.splitlines() if l.strip()][-15:]
-            out += "\n\n# wiki/log.md (last lines)\n\n" + "\n".join(tail)
+            out += f"\n\n# {name} (last lines)\n\n" + "\n".join(tail)
         return out
 
     def t_search(self, a):

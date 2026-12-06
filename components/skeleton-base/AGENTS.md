@@ -1,4 +1,4 @@
-<!-- base-folder:start v1 -->
+<!-- base-folder:start v2 -->
 # Skeleton Base: rules for every agent
 
 This folder is a personal knowledge base (a "second brain"). Plain Markdown files, readable by any tool.
@@ -33,9 +33,18 @@ This folder is a personal knowledge base (a "second brain"). Plain Markdown file
 - Every page under `wiki/` starts with frontmatter: `title`, `sources`, `updated` (YYYY-MM-DD), `scope` (`private` | `workspaces`).
 - One file = one topic. File names are lowercase with hyphens (`tax-policy.md`, never `note-12.md`).
 - A hard claim carries a quote line: `> "exact text" - raw/<file>`. Link pages with `[[page-name]]`.
-- New page: add it to `wiki/index.md` (or run `python3 tools/brain.py index`); log the change in `wiki/log.md`.
+- New page: add it to `wiki/index.md` (or run `python3 tools/brain.py index`); log the change in `progress/agents.log` (one line;
+  `wiki/log.md` is only the history of old bases, do not add to it).
   Then `python3 tools/brain.py map` redraws the mind map (`maps/brain.*`: generated, never edit by hand).
 - Templates for each note type are in `templates/`.
+
+## One home per kind, one page per fact
+- One kind of information has ONE home: a project's status -> `wiki/projects/`; facts about the owner -> `wiki/me/`;
+  a decision -> `wiki/decisions/`; a plan -> `plans/`; the change log -> `progress/agents.log`; tasks -> `board/`
+  (optional). Never keep the same kind in a second place.
+- One fact lives on ONE page. Other pages link it with `[[page]]` and do not copy it.
+- When a fact changes, grep its old value and fix or link every copy. `python3 tools/brain.py lint` warns when the
+  same sentence is on two pages.
 
 ## Saving knowledge
 Durable knowledge (facts, decisions, people, clients, project status) is saved in this base:

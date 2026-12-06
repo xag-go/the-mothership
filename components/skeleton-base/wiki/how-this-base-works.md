@@ -74,8 +74,8 @@ Change it with `python3 tools/brain.py engine sync-scope notes|all`.
 ## Everyday
 
 - Save a thought: tell your AI tool, or put a note in `raw/inbox/`.
-- Two logs, two jobs: `wiki/log.md` says what changed in the wiki (new page, ingest, lint); `progress/agents.log`
-  says what work an AI tool did (one line per job). Neither is edited, only appended.
+- One change log: `progress/agents.log` (one line per change or job, only appended). `wiki/log.md` is the history
+  of older bases and stays as it is.
 - Check the setup: `python3 tools/brain.py doctor`. It lists each problem with its fix.
 - A project or decision page says where it stands with `status:` (active, waiting, paused, superseded, done).
 - Old backups are removed after 30 days (the newest one is always kept); see `doctor` for the next cleanup.

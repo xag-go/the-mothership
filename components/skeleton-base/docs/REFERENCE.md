@@ -425,7 +425,7 @@ python3 tools/brain.py connect --mcp       # register it in every installed tool
 
 | tool | what it does |
 |---|---|
-| `recent` | `hot.md` and the last lines of `wiki/log.md`: read it first |
+| `recent` | `hot.md` and the last lines of `progress/agents.log` (else `wiki/log.md`): read it first |
 | `search` | full-text search over the wiki, board, `hot.md` and raw text files (in memory: nothing written) |
 | `list_pages` | wiki pages and board cards with their titles, optionally one folder |
 | `read_page` | one text file by its path inside the base; absolute paths, `..`, hidden files (`.git`, `.brain`, `.kits.json`) and links that leave the base are refused; at most 256 KB is returned |

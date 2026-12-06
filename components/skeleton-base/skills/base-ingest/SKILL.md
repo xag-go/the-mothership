@@ -15,7 +15,7 @@ Works with any model and any provider: only file reads, file writes and `tools/b
    `> "exact text" - raw/<path>`.
 5. Link related pages with `[[page-name]]`; add new pages to `wiki/index.md` (`python3 tools/brain.py index`).
 6. Record the ingest: `python3 tools/brain.py done raw/<path> wiki/<page>.md [...]`.
-7. Append one line to `wiki/log.md` and to `progress/agents.log`.
+7. Append one line to `progress/agents.log`.
 8. Run `python3 tools/brain.py lint` and fix every problem before you finish.
 9. Never edit or move files inside `raw/`.
 
