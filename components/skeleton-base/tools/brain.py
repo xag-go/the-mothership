@@ -206,7 +206,7 @@ import time
 import urllib.parse
 
 VERSION = "2"
-RELEASE = "1.8.5"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.6"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -1615,6 +1615,7 @@ def lint(root):
 
     # board
     rs = roles(root)
+    tasks_external, since = layout_tasks_home(root)
     for c, t in card_texts.items():
         check_links(c, t)
         fm = frontmatter(t)
@@ -1633,6 +1634,10 @@ def lint(root):
             errs.append(f"{rel(c, root)}: 'due' is not YYYY-MM-DD")
         if not re.match(r"^\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9\-]*$", c.stem):
             errs.append(f"{rel(c, root)}: card name must be YYYY-MM-DD-slug.md")
+        if tasks_external and fm.get("status") in ("todo", "doing", "waiting") and DATE.match(fm.get("updated") or "") \
+                and DATE.match(since) and fm["updated"] > since:
+            errs.append(f"{rel(c, root)}: tasks live outside board/ in this base (.brain/layout.json tasks_home); "
+                        f"a card updated after {since} must not be open there")
         if fm.get("status") == "doing" and fm.get("updated") and DATE.match(fm["updated"]):
             age = (dt.date.fromisoformat(today()) - dt.date.fromisoformat(fm["updated"])).days
             if age > 14:
@@ -4211,16 +4216,19 @@ def review_main(base, days=REVIEW_DAYS, max_pages=REVIEW_MAX, harness=None, mode
     m_default = model or st_models.get(REVIEW_TIER) or row.get(REVIEW_TIER)
     lock = wiki_lock(base, wait=True)
     checked, names, changed_n = 0, [], 0
+    finished = set()                                 # pages whose review ended ok (or had nothing to run): only they rotate (1.8.6)
     try:
         for rel_p, up, excerpts, counts in plan:
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if not excerpts:
                 review_log(base, {"at": stamp, "page": rel_p, "ok": None, "result": "no evidence"})
+                finished.add(rel_p)
                 continue
             clock = collector_lock(base)
             try:
                 text0 = read(base / rel_p) or ""
                 if sha(text0) in done:                       # reviewed with this exact text by an earlier run
+                    finished.add(rel_p)
                     continue
                 texts0, snap0, lint0 = wiki_texts(base), snapshot(base), lint_errors(base)
                 log0, backup = read(base / "progress" / "agents.log"), review_backup(base)
@@ -4247,6 +4255,7 @@ def review_main(base, days=REVIEW_DAYS, max_pages=REVIEW_MAX, harness=None, mode
                         print(f"review: {rel_p}: put back: {'; '.join(probs[:3])}")
                     continue
                 checked += 1
+                finished.add(rel_p)
                 text1 = read(base / rel_p) or ""
                 did = text1 != text0
                 done[sha(text0)] = {"day": today(), "page": rel_p}
@@ -4266,7 +4275,7 @@ def review_main(base, days=REVIEW_DAYS, max_pages=REVIEW_MAX, harness=None, mode
         today_d = dt.date.fromisoformat(today())
         seen = [r for r in st.get("old_seen") or []]
         for r_, _t, up_ in pages:                          # old wiki/me pages taken this run: the rotation moves on (1.8.5)
-            if r_.startswith("wiki/me/") and (today_d - dt.date.fromisoformat(up_)).days > REVIEW_OLD_DAYS and r_ not in seen:
+            if r_.startswith("wiki/me/") and (today_d - dt.date.fromisoformat(up_)).days > REVIEW_OLD_DAYS and r_ not in seen and r_ in finished:
                 seen.append(r_)
         st["old_seen"] = seen
         st["last_run"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -4278,11 +4287,6 @@ def review_main(base, days=REVIEW_DAYS, max_pages=REVIEW_MAX, harness=None, mode
             if lg.parent.is_dir():
                 with open(lg, "a", encoding="utf-8") as f:
                     f.write(line)
-            wl = base / "wiki" / "log.md"
-            if wl.is_file():
-                with open(wl, "a", encoding="utf-8") as f:
-                    f.write(f"{today()} | review | weekly review: {changed_n} page(s) changed of {checked} checked"
-                            f" ({', '.join(names) or 'none'})\n")
     finally:
         lock.close()
     if not quiet:
@@ -4312,6 +4316,7 @@ def harnesses_text():
 
 # ---------------------------------------------------------------- connect (pointer blocks, hooks, timer)
 CONNECT_VERSION = "2"
+SKILL_SKIP_DIRS = {"venv", "node_modules", "__pycache__"}      # 1.8.6: not copied by connect (dot-dirs neither)
 SKILL_FILE_MAX = 2 * 1024 * 1024                       # connect copies a skill folder file up to this size (1.8.5)
 CONNECT_FILES = ((".claude", "CLAUDE.md"), (".codex", "AGENTS.md"), (".gemini", "GEMINI.md"))   # + AUTO_TOOLS
 HOOK_EVENTS = ("SessionEnd", "PreCompact")
@@ -5514,6 +5519,7 @@ class Connector:
         self.base = pathlib.Path(base).resolve()
         self.home = home_dir()
         self.log = []
+        self.skill_skipped = set()
         self.bdir = None
         self.tools, self.auto_extra = {}, []
         self.needs, self.warn, self._oc_major = {}, {}, None
@@ -6259,14 +6265,19 @@ class Connector:
         note = (f"\n> Installed by Skeleton Base `connect` for the base at `{b}`: run its commands there "
                 f"(`cd {shq(b)}` first, or use `python3 {shq(b + '/tools/brain.py')}`).\n")
         for sk in sorted((self.base / "skills").glob("*/SKILL.md")) if base else []:
-            for f in sorted(sk.parent.rglob("*")):
-                if not f.is_file() or ".git" in f.relative_to(sk.parent).parts:
+            files = []
+            for dp, dns, fns in os.walk(sk.parent):              # 1.8.6: no dot-dirs, venvs, caches, node_modules
+                dns[:] = sorted(x for x in dns if not x.startswith(".") and x not in SKILL_SKIP_DIRS)
+                files += [pathlib.Path(dp) / x for x in sorted(fns)]
+            for f in sorted(files):
+                if not f.is_file():
                     continue
                 try:
                     if f.stat().st_size > SKILL_FILE_MAX:      # 1.8.5: whole folder is copied, big files are not
-                        continue
+                        raise UnicodeDecodeError("utf-8", b"", 0, 1, "big")
                     t = f.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
+                    self.skill_skipped.add(rel(f, self.base))     # counted, said once in the connect output
                     continue
                 if f.name == "SKILL.md":
                     end = t.find("\n---", 4) if t.startswith("---\n") else -1
@@ -6449,7 +6460,10 @@ class Connector:
         if SKILLS_DIR in roots:
             self.link_skills(rec)
         store = rec.setdefault("skills", {})
+        self.skill_skipped = set()
         texts = {r: t for root in roots for r, t in self.skill_texts(root, base=root not in shared).items()}
+        if self.skill_skipped:
+            self.log.append(f"skills: {len(self.skill_skipped)} file(s) not copied (binary or over 2 MB)")
         if any(root in shared for root in roots):
             self.log.append("Hermes reads the base's skills from its skills.external_dirs: only base-home is "
                             "installed in its skills folder")
@@ -6831,6 +6845,10 @@ class Connector:
         for what, page, line, shown in review:
             lines.append(f"- {what}: `{page}` has `{line}`; Frugal-Bridge USER.md has `{shown}`"
                          + ("" if what == "duplicate" else " (the base kept its line)"))
+        if layout_tasks_home(self.base)[0]:      # 1.8.6: tasks live outside board/ here: print the items, make no card
+            self.log.append("Frugal-Bridge USER.md: please check these (no board card: this base keeps tasks outside board/):")
+            self.log.extend("  " + l[2:] for l in lines)
+            return None
         old = read(p)
         if old is None:
             title = "Review what came from Frugal-Bridge USER.md"
@@ -13709,6 +13727,19 @@ def layout_extra(base):
         return set()
     return {x["path"].strip("/") for x in d.get("extra_top", []) or []
             if isinstance(x, dict) and isinstance(x.get("path"), str) and str(x.get("reason", "")).strip()}
+
+
+def layout_tasks_home(base):
+    """(True, since) when .brain/layout.json says {"tasks_home": "external", "tasks_home_since": "YYYY-MM-DD"}: this base
+    keeps its tasks outside board/ (1.8.6). Default (no setting): (False, "")."""
+    try:
+        d = json.loads(read(pathlib.Path(base) / ".brain/layout.json") or "{}")
+    except ValueError:
+        return False, ""
+    if not isinstance(d, dict) or d.get("tasks_home") != "external":
+        return False, ""
+    since = d.get("tasks_home_since")
+    return True, since if isinstance(since, str) else ""
 
 
 def plan_gate(base, raw):

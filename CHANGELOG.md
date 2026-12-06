@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.27 (2026-12-06)
+- Vendors Skeleton Base 1.8.6 (d091c78): the weekly review no longer writes the old wiki/log.md; `connect` skips
+  .venv, node_modules and binary files and says how many it left out; a base can say its tasks live elsewhere
+  (`tasks_home: external` in .brain/layout.json) and then lint stops new board cards; the review marks an old page
+  as seen only after a good run.
+
 ## v1.2.26 (2026-12-06)
 - Vendors Skeleton Base 1.8.5 (e71fd6d): one home per kind of information and one page per fact (rule in the
   AGENTS.md block, v2); `progress/agents.log` is the one change log (`wiki/log.md` = history); `lint` warns about the

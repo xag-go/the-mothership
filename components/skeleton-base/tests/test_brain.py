@@ -506,6 +506,23 @@ class LintTests(Base):
         r = self.lint(d)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_tasks_home_external_makes_a_new_open_board_card_an_error(self):
+        d = self.fresh()
+        self.write(d, ".brain/layout.json", json.dumps({"tasks_home": "external", "tasks_home_since": "2026-11-20"}))
+        self.write(d, "board/2026-11-11-old.md", self.card(updated="2026-11-11"))
+        self.assertEqual(self.lint(d).returncode, 0, "a card from before the date is fine")
+        self.write(d, "board/2026-11-21-new.md", self.card(updated="2026-11-21", status="done"))
+        self.assertEqual(self.lint(d).returncode, 0, "a done card is fine")
+        self.write(d, "board/2026-11-22-new2.md", self.card(updated="2026-11-22", status="waiting"))
+        r = self.lint(d)
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tasks live outside board/", r.stderr)
+
+    def test_without_tasks_home_a_new_board_card_is_fine(self):
+        d = self.fresh()
+        self.write(d, "board/2026-11-22-new2.md", self.card(updated="2026-11-22", status="todo"))
+        self.assertEqual(self.lint(d).returncode, 0)
+
     def test_card_bad_status(self):
         self.planted(lambda d: self.write(d, "board/2026-11-11-x.md", self.card(status="maybe")), "bad status")
 
@@ -7001,7 +7018,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.5")
+        self.assertEqual(B.RELEASE, "1.8.6")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8073,13 +8090,14 @@ class ReviewTests(FileBase):
         return [l for l in self.calls_log.read_text().splitlines() if l.strip()]
 
     def test_edit_is_kept_logged_and_not_repeated(self):
+        self.log0 = (self.base / "wiki/log.md").read_text()
         r = self.review(code=0)
         self.assertIn("1 page(s) checked, 1 changed", r.stdout)
         self.assertIn("Corrected: Project Alpha pricing", self.page("projects/project-alpha.md"))
         self.assertEqual(len(self.calls()), 1)
         self.assertIn("| review | claude: 1 page(s) checked, 1 changed | wiki/projects/project-alpha.md",
                       (self.base / "progress/agents.log").read_text())
-        self.assertIn("review | weekly review", (self.base / "wiki/log.md").read_text())
+        self.assertEqual((self.base / "wiki/log.md").read_text(), self.log0, "1.8.6: review never writes wiki/log.md")
         self.assertEqual(len(json.loads((self.base / ".brain/review.json").read_text())["done"]), 2)
         r = self.review(code=0)
         self.assertIn("needs a check", r.stdout)
@@ -8096,6 +8114,18 @@ class ReviewTests(FileBase):
         self.assertIn('"ok": false', (self.base / ".brain/review.log").read_text())
         self.assertFalse((self.base / ".brain/review.json").exists() and
                          json.loads((self.base / ".brain/review.json").read_text()).get("done"))
+
+    def test_failed_review_does_not_move_the_old_me_page_rotation(self):
+        for f in (self.base / "wiki/projects").glob("*.md"):
+            f.unlink()
+        self.write(self.base, "wiki/me/project-alpha.md", "---\ntitle: Project Alpha\nsources: [x]\nupdated: 2026-09-01\nscope: private\n---\n\n# Project Alpha\n\n"
+                   + "\n".join(f"- Line {i}: Project Alpha keeps its notes in plain text." for i in range(12)) + "\n")
+        self.ok("index")
+        seen = lambda: json.loads((self.base / ".brain/review.json").read_text()).get("old_seen", [])
+        self.review(code=0, mode="other")                        # the run fails: put back
+        self.assertEqual(seen(), [], "a failed run must not mark the page seen")
+        self.review(code=0, mode="edit")
+        self.assertEqual(seen(), ["wiki/me/project-alpha.md"])
 
     def test_no_evidence_is_skipped(self):
         self.transcript.write_text("")
@@ -8133,7 +8163,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.5")
+        self.assertEqual(B.RELEASE, "1.8.6")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8257,6 +8287,44 @@ class NoDupTests(HomeBase):
         self.assertEqual(len(sel(2, {})), 2, "--max is respected")
         self.assertIn("wiki/me/a.md", sel(4, {"old_seen": ["wiki/me/a.md", "wiki/me/b.md", "wiki/me/c.md"]}),
                       "rotation starts again when all were seen")
+
+    def test_tasks_home_external_gives_no_review_card_but_lists_the_items(self):
+        m = self.brain_module()
+        review = [("conflict", "wiki/me/a.md", "- Language: French", "- Language: English"),
+                  ("duplicate", "wiki/me/b.md", "- Name: Alex", "- Name: Alex")]
+        c = m.Connector(self.base)
+        card = c.review_card(self.home / "USER.md", "wiki/me", review)
+        self.assertEqual(card, "board/2026-12-06-review-frugal-user-import.md", "default: unchanged")
+        self.assertTrue((self.base / card).is_file())
+        (self.base / card).unlink()
+        self.write(self.base, ".brain/layout.json", json.dumps({"tasks_home": "external"}))
+        c = m.Connector(self.base)
+        self.assertIsNone(c.review_card(self.home / "USER.md", "wiki/me", review))
+        self.assertFalse(list((self.base / "board").glob("*review-frugal*")))
+        self.assertTrue(any("conflict: `wiki/me/a.md` has `- Language: French`" in l for l in c.log), c.log)
+        self.assertTrue(any("duplicate: `wiki/me/b.md`" in l for l in c.log), c.log)
+
+    def test_connect_skips_venv_and_dot_dirs_and_counts_binary_files(self):
+        m = self.brain_module()
+        self.write(self.base, "skills/base-x/SKILL.md", "---\nname: base-x\ndescription: d\n---\n\nBody\n")
+        self.write(self.base, "skills/base-x/scripts/run.py", "print(1)\n")
+        for d in (".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".hidden", "scripts/.venv"):
+            self.write(self.base, f"skills/base-x/{d}/lib.py", "x = 1\n")
+        (self.base / "skills/base-x/blob.bin").write_bytes(b"\xff\xfe\x00\x01")
+        c = m.Connector(self.base)
+        out = c.skill_texts(".agents/skills")
+        self.assertIn(".agents/skills/base-x/scripts/run.py", out)
+        self.assertFalse([k for k in out if any(x in k for x in (".venv", "/venv/", "node_modules", "__pycache__",
+                                                                 ".pytest_cache", ".hidden", "blob.bin"))], sorted(out))
+        self.assertEqual(c.skill_skipped, {"skills/base-x/blob.bin"})
+
+    def test_connect_skips_venv_and_dot_dirs_and_counts_binary_files_in_the_output(self):
+        m = self.brain_module()
+        self.write(self.base, "skills/base-x/SKILL.md", "---\nname: base-x\ndescription: d\n---\n\nBody\n")
+        (self.base / "skills/base-x/blob.bin").write_bytes(b"\xff\xfe\x00\x01")
+        c = m.Connector(self.base)
+        c.install_skills({}, [".agents/skills"])
+        self.assertEqual(sum("1 file(s) not copied (binary or over 2 MB)" in l for l in c.log), 1, c.log)
 
     def test_connect_copies_whole_skill_folder_without_git_or_big_files(self):
         m = self.brain_module()

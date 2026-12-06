@@ -2,6 +2,21 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.6 - 2026-12-06
+
+Fixes after an outside review of 1.8.5.
+- `review` no longer writes to `wiki/log.md` (only `progress/agents.log` is the change log; `wiki/log.md` stays as the
+  history of old bases).
+- `connect` copies a skill folder without `.venv`, `venv`, `node_modules`, `__pycache__`, `.git`, `.pytest_cache` or
+  any folder starting with a dot. Files it cannot copy (binary, not UTF-8, or over 2 MB) are counted and said once:
+  "N file(s) not copied (binary or over 2 MB)".
+- New optional setting in `.brain/layout.json`: `"tasks_home": "external"` (this base keeps its tasks outside `board/`)
+  with `"tasks_home_since": "YYYY-MM-DD"`. Then `lint` reports an error for a board card updated after that date with
+  status todo, doing or waiting, and the Frugal-Bridge USER.md import prints its review items in the connect output
+  instead of creating a board card. Without the setting nothing changes.
+- `review`: an old `wiki/me` page counts as seen (the weekly rotation moves on) only when its review finished ok. A
+  failed run tries the same page again next week.
+
 ## v1.8.5 - 2026-12-06
 
 One home for each kind of information, one page for each fact.
