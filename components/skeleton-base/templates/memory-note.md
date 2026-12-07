@@ -1,5 +1,6 @@
 ---
 title: Short name of the fact or rule
+summary:  # one line: what this page holds (shown in the index and by search)
 sources: [raw/... path, or "owner said, transcript YYYY-MM-DD"]
 updated: YYYY-MM-DD
 scope: private

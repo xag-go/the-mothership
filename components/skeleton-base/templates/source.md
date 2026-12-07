@@ -1,5 +1,6 @@
 ---
 title: Source title
+summary:  # one line: what this page holds (shown in the index and by search)
 sources: [raw/docs/file-name.ext]
 updated: YYYY-MM-DD
 scope: private

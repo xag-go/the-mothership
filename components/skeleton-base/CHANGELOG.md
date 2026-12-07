@@ -2,6 +2,27 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.9 - 2026-12-07
+
+Ideas from the biggest shared-memory projects on GitHub (mem0, Letta, Graphiti, OpenViking, claude-obsidian, sage-wiki,
+ECC, caura and others). Old facts are marked, never deleted; agents choose pages from one-line summaries; any tool
+learns the rules from the MCP server. Nothing is moved or deleted by these checks.
+- Any wiki page may carry `status:` (active by default, `superseded`, `archived`, and the project/decision values),
+  `superseded_by: [[page]]` and `valid_until: YYYY-MM-DD`. Lint: a superseded page with no successor, a successor that
+  is not a page (error), a chain of superseded pages (names the current one), a passed `valid_until`, `hot.md` linking
+  an old page. A bad status outside projects/decisions only warns.
+- `summary:` one line per page: lint warns once for pages without it (and over 200 characters); `wiki/index.md` and the
+  MCP `list_pages` and `search` show it. Templates carry it.
+- `consolidate`: proposals only (pages sharing sentences, pages not updated for `stale_days` (layout.json, 180), links
+  to a superseded page, passed `valid_until`). The weekly review has the same list under "Tidy candidates".
+- MCP server: a 30+ line behaviour text in its instructions; `--tool <id>` set by `connect` for each tool and stamped
+  on every saved note (`tool:` in the note header); new `whoami` tool. `brain.py instructions` prints the same text.
+- `plan-gate` hook also stops a new wiki page with no frontmatter (title, updated, scope) or in a new top-level wiki
+  folder (clients, people, projects, decisions, sops, weekly are made by their first page). Fail-open.
+- Weekly review: "Rule files changed this week" lists commits touching AGENTS.md, agents/, skills/.
+- New skill `base-connect`: how a new AI tool connects itself to the base.
+- A tool that reuses another tool's MCP config (Grok or Devin importing Claude's) reports that tool's id in `whoami`.
+
 ## v1.8.8 - 2026-12-06
 
 Fixes after an outside review of 1.8.7. The new checks still only warn; nothing is moved or deleted.

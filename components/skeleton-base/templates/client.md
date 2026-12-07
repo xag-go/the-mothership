@@ -1,5 +1,6 @@
 ---
 title: Client Name
+summary:  # one line: what this page holds (shown in the index and by search)
 sources: [raw/clients/slug/...]
 updated: YYYY-MM-DD
 scope: private

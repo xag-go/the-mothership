@@ -31,6 +31,8 @@ This folder is a personal knowledge base (a "second brain"). Plain Markdown file
 
 ## Writing pages
 - Every page under `wiki/` starts with frontmatter: `title`, `sources`, `updated` (YYYY-MM-DD), `scope` (`private` | `workspaces`).
+  Also `summary:` (one line: what the page holds, not its state). An old page is never deleted: `status: superseded`
+  with `superseded_by: [[new-page]]`, or `status: archived`. `python3 tools/brain.py consolidate` proposes merges and archives.
 - One file = one topic. File names are lowercase with hyphens (`tax-policy.md`, never `note-12.md`).
 - A hard claim carries a quote line: `> "exact text" - raw/<file>`. Link pages with `[[page-name]]`.
 - New page: add it to `wiki/index.md` (or run `python3 tools/brain.py index`); log the change in `progress/agents.log` (one line;

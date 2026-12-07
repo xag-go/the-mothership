@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.29 (2026-12-07)
+- Vendors Skeleton Base 1.8.9 (c290f99): any wiki page can say it is old (`status: superseded` + `superseded_by:`,
+  `archived`, `valid_until:`) and lint checks it; a one-line `summary:` per page, shown in the index and the MCP;
+  `consolidate` (and the weekly review) proposes merges, archives and link fixes and changes nothing; the MCP server
+  explains the base's rules to any tool, knows which tool it serves (`--tool`, `whoami`) and stamps it on notes; a new
+  wiki page with no frontmatter or in a new folder is stopped at write time; the weekly review lists changes to the
+  rule files; new `base-connect` skill. Three Codex review rounds fixed.
+
 ## v1.2.28 (2026-12-06)
 - Vendors Skeleton Base 1.8.8 (f9c9524; 1.8.7 + 1.8.8): the rules written into each tool say "one fact = one page" and "the base
   first, tool memory only a short copy"; the Board section is optional (`tasks_home: external`); new checks for

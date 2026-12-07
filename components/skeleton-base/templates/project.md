@@ -1,6 +1,8 @@
 ---
 title: Project Name
+summary:  # one line: what this page holds (shown in the index and by search)
 status: active  # active | waiting | paused | done
+# superseded_by: [[new-page]]   (only when status is superseded)
 sources: [raw/...]
 updated: YYYY-MM-DD
 scope: private
