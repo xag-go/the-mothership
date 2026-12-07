@@ -2,7 +2,9 @@
 
 ## v1.2.30 (2026-12-07)
 - Vendors Skeleton Base 1.8.10: re-connect replaces the older MCP entry in YAML configs (Hermes, Goose) instead of
-  adding a second one, and cleans the duplicate that 1.8.9 left; an end-to-end test covers it.
+  adding a second one, and cleans the duplicate that 1.8.9 left (only the direct entries under `mcp_servers` are
+  touched); an end-to-end test covers it. The index shows each page's summary instead of its title; no "split it"
+  warning on generated pages; a fresh base's `wiki/me/` pages carry a summary.
 
 ## v1.2.29 (2026-12-07)
 - Vendors Skeleton Base 1.8.9 (c290f99): any wiki page can say it is old (`status: superseded` + `superseded_by:`,

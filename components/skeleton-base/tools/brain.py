@@ -318,7 +318,7 @@ GLOSSARY_TERMS = [
     ("superseded_by", "on a superseded page: the name of the page that replaces it (frontmatter `superseded_by:`)."),
     ("valid_until", "the date (YYYY-MM-DD) until which a fact on a page holds; lint warns once it has passed "
                "(frontmatter `valid_until:`)."),
-    ("summary", "one line on a page: what it holds (not its state: no status, version or date that changes), shown in the index and by the MCP list and search "
+    ("summary", "one line on a page: what it holds (not its state: no status, version or date that changes), shown in the index instead of the title and by the MCP list and search "
                "(frontmatter `summary:`, 200 characters at most)."),
     ("supersedes", "on a decision page: the decision it replaces."),
     ("weekly", "the Sunday review in wiki/weekly/, written from the log and the doctor (`weekly`)."),
@@ -1918,6 +1918,8 @@ def lint(root):
             errs.append(f"{rel(p, root)}: orphan (no inbound links; link it or run index)")
 
     for p in wiki_pages(root):
+        if rel(p, root) in GENERATED_PAGES or p == root / "wiki" / "index.md":   # 1.8.10: rebuilt by the program, not split by hand
+            continue
         if p.stat().st_size > WIKI_PAGE_WARN:
             warns.append(f"{rel(p, root)}: {p.stat().st_size // 1000} KB, over {WIKI_PAGE_WARN // 1000} KB: split it")
     if (root / "README.md").is_file() and (root / "README.md").stat().st_size > README_WARN:
@@ -1988,9 +1990,8 @@ def index_rows(root):
             continue
         fm = frontmatter(p.read_text(encoding="utf-8")) or {}
         sub = rel(p.parent, root / "wiki") if p.parent != root / "wiki" else "(top)"
-        line = f"- [[{p.stem}]] - {fm.get('title', p.stem)} ({fm.get('updated', '?')})"
-        if summary_of(fm):
-            line += f" - {summary_of(fm)}"
+        # 1.8.10: the summary replaces the title when there is one (the index stays small enough to read)
+        line = f"- [[{p.stem}]] - {summary_of(fm) or fm.get('title', p.stem)} ({fm.get('updated', '?')})"
         groups.setdefault(sub, []).append(line)
     out = []
     for g in sorted(groups):
@@ -5441,6 +5442,25 @@ def yaml_block_list(text, parent, key):
     return items
 
 
+def yaml_children(lines, key):
+    """Indexes of the direct child lines of the single top-level `key:` block (same indent as its first child)."""
+    tops = [i for i, l in enumerate(lines) if re.match(YAML_TOP.format(re.escape(key)), l)]
+    if len(tops) != 1:
+        return []
+    out, ind = [], None
+    for j in range(tops[0] + 1, len(lines)):
+        l = lines[j]
+        if not l.strip() or l.lstrip().startswith("#"):
+            continue
+        if not l.startswith(" "):
+            break
+        sp = len(l) - len(l.lstrip(" "))
+        ind = sp if ind is None else ind
+        if sp == ind:
+            out.append(j)
+    return out
+
+
 def yaml_apply(text, key, line):
     """Minimal-safe YAML edit: one line (`name: {flow map}` or `- item`) added as the first child of the
     top-level block `key:` (created at the end when missing). Refused (note) for anything else: a flow value
@@ -5452,20 +5472,23 @@ def yaml_apply(text, key, line):
     if any(re.match(r"^(---|\.\.\.)\s*$", l) for l in lines[1:]):
         return None, None, "holds several YAML documents: add it by hand"
     prev = re.sub(r', "--tool", "[^"]*"', "", line)          # 1.8.10: the entry an older release wrote
-    olds = [j for j, l in enumerate(lines) if prev != line and l.strip() == prev.strip()]
-    if any(l.strip() == line.strip() for l in lines):
+    top0 = [i for i, l in enumerate(lines) if re.match(YAML_TOP.format(re.escape(key)), l)]
+    block = yaml_children(lines, key)                             # direct children of `key:` only (never a prompt text)
+    if any(lines[j].strip() == line.strip() for j in block):
+        olds = [j for j in block if prev != line and lines[j].strip() == prev.strip()]
         if not olds:
             return None, None, None
         old = lines[olds[0]]                                      # both there (1.8.9 added a second line): drop the old
         del lines[olds[0]]
         return "\n".join(lines), {"insert": "", "replaced": old}, None
+    olds = [j for j in block if prev != line and lines[j].strip() == prev.strip()]
     if olds:                                                      # the old generated entry: replace it in place
         old = lines[olds[0]]
         lines[olds[0]] = old[:len(old) - len(old.lstrip())] + line.strip()
         return "\n".join(lines), {"insert": "", "replaced": old}, None
     name = re.match(r"([\w.-]+):\s*\{", line.strip())
-    if name and any(re.match(rf"\s+{re.escape(name.group(1))}:", l) for l in lines):
-        return None, None, f"already has `{name.group(1)}:` with other settings: fix it by hand"   # 1.8.10
+    if name and any(re.match(rf"""\s+["']?{re.escape(name.group(1))}["']?\s*:""", lines[j]) for j in block):
+        return None, None, f"already has `{name.group(1)}:` with other settings: fix it by hand"
     tops = [i for i, l in enumerate(lines) if re.match(YAML_TOP.format(re.escape(key)), l)]
     if len(tops) > 1:
         return None, None, f"has `{key}:` twice: add it by hand"
@@ -5495,7 +5518,8 @@ def yaml_apply(text, key, line):
 def yaml_undo(text, e):
     if e.get("replaced"):                                         # 1.8.10: put the older entry back
         lines = text.split("\n")
-        for j, l in enumerate(lines):
+        for j in yaml_children(lines, e["key"]):
+            l = lines[j]
             if l.strip() == e["line"].strip():
                 lines[j] = e["replaced"]
                 return "\n".join(lines)

@@ -8662,7 +8662,7 @@ class SummaryStatusTests(Base):
         self.hub("with-sum", "no-sum")
         self.assertEqual(self.brain(self.d, "index").returncode, 0)
         lines = (self.d / "wiki/index.md").read_text().splitlines()
-        self.assertIn("- [[with-sum]] - With summary (2026-11-11) - Short one-line summary.", lines)
+        self.assertIn("- [[with-sum]] - Short one-line summary. (2026-11-11)", lines)
         self.assertIn("- [[no-sum]] - No summary (2026-11-11)", lines)
 
     def test_mcp_list_and_search_show_the_summary(self):
@@ -9388,3 +9388,49 @@ class YamlReconnectTests(ToolHome):
             self.ok("connect", "--mcp")                          # idempotent
             self.assertEqual(len(self.hermes_entries()), 1)
             self.ok("disconnect")
+
+
+class GeneratedPageSizeTests(Base):
+    """1.8.10: lint never says "split it" for a page the program rebuilds (index, sessions...)."""
+
+    def test_generated_pages_get_no_split_warning(self):
+        d = self.fresh("base")
+        big = "x " * 20000
+        (d / "wiki/sessions.md").write_text("---\ntitle: Sessions\nsources: [x]\nupdated: 2026-12-07\nscope: private\n---\n\n" + big)
+        r = self.brain(d, "lint")
+        self.assertNotIn("sessions.md: 40 KB", r.stdout + r.stderr)
+        self.assertNotIn("split it", r.stdout + r.stderr)
+        self.assertNotIn("have no summary", r.stdout + r.stderr)
+
+
+class YamlBlockScopeTests(unittest.TestCase):
+    """1.8.10 review: only children of `mcp_servers:` count (a prompt text or another block is never touched)."""
+    NEW = 'skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b", "--tool", "hermes"]}'
+    OLD = 'skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b"]}'
+
+    def test_entry_in_another_block_is_left_and_first_connect_works(self):
+        text = "other:\n  skeleton-base: {}\nprompt: |\n  " + self.OLD + "\nmcp_servers:\n  x: {}\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(note)
+        self.assertIn("  " + self.OLD, new)                     # the prompt text is unchanged
+        self.assertIn("other:\n  skeleton-base: {}", new)
+        self.assertIn("  " + self.NEW, new.split("mcp_servers:")[1])
+
+    def test_quoted_same_name_is_refused(self):
+        text = 'mcp_servers:\n  "skeleton-base": {command: custom}\n'
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(new)
+        self.assertIn("by hand", note)
+
+    def test_text_nested_under_another_server_is_not_an_entry(self):
+        text = "mcp_servers:\n  other:\n    prompt: |\n      " + self.OLD + "\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(note)
+        self.assertIn("      " + self.OLD, new)                 # the nested prompt text is unchanged
+        self.assertIn("  " + self.NEW, new)
+
+    def test_no_block_and_entry_text_in_a_prompt_still_registers(self):
+        text = "prompt: |\n  " + self.NEW + "\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
+        self.assertIsNone(note)
+        self.assertIn("mcp_servers:\n  " + self.NEW, new)

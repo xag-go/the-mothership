@@ -8,6 +8,9 @@ Changes to the skeleton structure and tools (not to anyone's content).
   (with `--tool`), instead of adding a second line with the same name (YAML then kept the old one). A base that 1.8.9
   already doubled is cleaned: the old line goes. An entry with the same name but other settings is left alone and
   `connect` asks to fix it by hand.
+- `wiki/index.md` shows a page's summary instead of its title (the index stayed about half as big as title + summary).
+- Lint no longer says "split it" for pages the program rebuilds (index, sessions, glossary...): nobody splits them by hand.
+- The pages a new base starts with (`wiki/me/`) carry a summary, so a fresh base has no summary warning.
 
 ## v1.8.9 - 2026-12-07
 

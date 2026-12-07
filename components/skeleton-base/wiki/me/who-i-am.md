@@ -1,5 +1,6 @@
 ---
 title: Who I am
+summary: Who the owner is - work, background, tools and the basic facts every agent needs.
 sources: [interview]
 updated: 2026-01-01
 scope: private
