@@ -2,6 +2,15 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.11 - 2026-12-07
+
+- Hermes profiles get the base MCP server too: each `~/.hermes/profiles/<name>/config.yaml` gets its own entry with
+  `--tool hermes-<name>`, and a profile made later gets it on the next connect or watch run. `doctor` warns, one line
+  per profile, when a profile has no entry.
+- `mcp --tool hermes-<name>` is accepted (`whoami` shows it); a bad id such as `hermes-` is refused.
+- A profile copied from the main config (its entry says `--tool hermes`) gets its own id on the next connect; a profile
+  whose config.yaml is a link to another file is skipped; doctor also warns when a profile's entry has the wrong id.
+
 ## v1.8.10 - 2026-12-07
 
 - Re-connect replaces the MCP entry that an older release wrote in a YAML config (Hermes, Goose) with the new one

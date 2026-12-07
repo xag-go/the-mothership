@@ -7040,7 +7040,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.10")
+        self.assertEqual(B.RELEASE, "1.8.11")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8185,7 +8185,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.10")
+        self.assertEqual(B.RELEASE, "1.8.11")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8372,7 +8372,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.10")
+        self.assertEqual(B.RELEASE, "1.8.11")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
@@ -9434,3 +9434,119 @@ class YamlBlockScopeTests(unittest.TestCase):
         new, undo, note = B.yaml_apply(text, "mcp_servers", self.NEW)
         self.assertIsNone(note)
         self.assertIn("mcp_servers:\n  " + self.NEW, new)
+
+
+class HermesProfilesMcpTests(ToolHome):
+    """1.8.11: every Hermes profile (~/.hermes/profiles/<name>/config.yaml) gets its own skeleton-base entry with
+    --tool hermes-<name>; a profile made later gets it on the next connect (watch runs connect too)."""
+
+    OLD = '  skeleton-base: {"command": "python3", "args": ["%s/tools/brain.py", "mcp", "--base", "%s"]}'
+
+    def setUp(self):
+        super().setUp()
+        b = str(self.base)
+        self.write(self.home, ".hermes/config.yaml", "model: x\nmcp_servers:\n" + self.OLD % (b, b) + "\n")
+        self.write(self.home, ".hermes/profiles/brother/config.yaml",
+                   "model: y\nmcp_servers:\n" + self.OLD % (b, b) + "\n  other: {}\n")
+        self.write(self.home, ".hermes/profiles/work/config.yaml", "model: z\nmcp_servers:\n  other: {}\n")
+        self.write(self.home, ".hermes/profiles/.hidden/config.yaml", "mcp_servers:\n  other: {}\n")
+        self.files = [".hermes/config.yaml", ".hermes/profiles/brother/config.yaml",
+                      ".hermes/profiles/work/config.yaml", ".hermes/profiles/.hidden/config.yaml"]
+
+    def snap(self):
+        return {r: (self.home / r).read_text() for r in self.files}
+
+    def entries(self, rel):
+        return [l for l in (self.home / rel).read_text().splitlines() if l.strip().startswith("skeleton-base:")]
+
+    def test_every_profile_gets_its_own_entry_and_the_rest_is_untouched(self):
+        before = self.snap()
+        self.ok("connect", "--mcp")
+        e = self.entries(".hermes/profiles/brother/config.yaml")
+        self.assertEqual(len(e), 1, e)
+        self.assertIn('"--tool", "hermes-brother"', e[0])
+        e = self.entries(".hermes/profiles/work/config.yaml")
+        self.assertEqual(len(e), 1, e)
+        self.assertIn('"--tool", "hermes-work"', e[0])
+        main = self.entries(".hermes/config.yaml")
+        self.assertEqual(len(main), 1, main)
+        self.assertIn('"--tool", "hermes"', main[0])
+        self.assertIn("  other: {}", (self.home / ".hermes/profiles/brother/config.yaml").read_text())
+        self.assertEqual((self.home / ".hermes/profiles/.hidden/config.yaml").read_text(),
+                         before[".hermes/profiles/.hidden/config.yaml"])
+
+    def test_connect_twice_changes_nothing(self):
+        self.ok("connect", "--mcp")
+        once = self.snap()
+        self.assertIn('"--tool", "hermes-work"', once[".hermes/profiles/work/config.yaml"])
+        self.ok("connect", "--mcp")
+        self.assertEqual(self.snap(), once)
+
+    def test_disconnect_removes_profile_entries_and_restores_the_old_line(self):
+        b = str(self.base)
+        self.ok("connect", "--mcp")
+        self.assertIn('"--tool", "hermes-work"', self.entries(".hermes/profiles/work/config.yaml")[0])
+        self.ok("disconnect")
+        self.assertEqual(self.entries(".hermes/profiles/work/config.yaml"), [])
+        self.assertEqual(self.entries(".hermes/profiles/brother/config.yaml"), [self.OLD % (b, b)])
+        self.assertIn("  other: {}", (self.home / ".hermes/profiles/brother/config.yaml").read_text())
+
+    def test_profile_made_later_gets_its_entry_on_the_next_connect(self):
+        self.ok("connect", "--mcp")
+        self.write(self.home, ".hermes/profiles/late/config.yaml", "mcp_servers:\n  other: {}\n")
+        self.ok("connect")                                   # plain connect: MCP stays on (sticky)
+        e = self.entries(".hermes/profiles/late/config.yaml")
+        self.assertEqual(len(e), 1, e)
+        self.assertIn('"--tool", "hermes-late"', e[0])
+
+    def test_watch_locations_see_a_new_profile_config(self):
+        locs = B.watch_locations(self.base, self.home)
+        hits = [l for l in locs if l["source"] == "hermes" and l["root"].endswith(os.path.join(".hermes", "profiles"))
+                and "*/config.yaml" in l["match"]]
+        self.assertTrue(hits, [(l["source"], l["root"], l["match"]) for l in locs if l["source"] == "hermes"])
+
+    def test_doctor_warns_one_line_per_profile_without_entry(self):
+        self.ok("connect", "--mcp")
+        self.write(self.home, ".hermes/profiles/late/config.yaml", "mcp_servers:\n  other: {}\n")
+        r = self.hb("doctor", "--base", str(self.base))
+        lines = [l for l in (r.stdout + r.stderr).splitlines() if "late" in l and "skeleton-base" in l]
+        self.assertEqual(len(lines), 1, r.stdout + r.stderr)
+        self.assertIn("WARN", lines[0])
+        self.assertEqual([l for l in (r.stdout + r.stderr).splitlines() if "brother" in l and "WARN" in l], [])
+
+    def test_mcp_accepts_a_profile_id_and_whoami_returns_it(self):
+        s = McpSession(self.base, "--tool", "hermes-brother")
+        self.addCleanup(lambda: s.p.poll() is None and s.p.kill())
+        text, err = s.tool("whoami")
+        self.assertFalse(err, text)
+        self.assertIn("tool: hermes-brother", text)
+
+    def test_bad_profile_ids_are_refused(self):
+        for bad in ("hermes-", "hermes-../x"):
+            with self.subTest(tool=bad):
+                r = self.hb("mcp", "--base", str(self.base), "--tool", bad)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("unknown --tool", r.stderr)
+
+
+class HermesProfilesReviewTests(unittest.TestCase):
+    """1.8.11 review: a profile copied from the main config gets its own id; a symlinked config.yaml is skipped."""
+    MAIN = 'skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b", "--tool", "hermes"]}'
+    PROF = 'skeleton-base: {"command": "python3", "args": ["/b/tools/brain.py", "mcp", "--base", "/b", "--tool", "hermes-brother"]}'
+
+    def test_copied_main_entry_becomes_the_profile_entry(self):
+        text = "mcp_servers:\n  " + self.MAIN + "\n  other: {}\n"
+        new, undo, note = B.yaml_apply(text, "mcp_servers", self.PROF)
+        self.assertIsNone(note)
+        self.assertEqual(new.count("skeleton-base:"), 1)
+        self.assertIn('"--tool", "hermes-brother"', new)
+        self.assertIn("  other: {}", new)
+        self.assertEqual(B.yaml_undo(new, {"line": self.PROF, "key": "mcp_servers", **undo}), text)
+
+    def test_symlinked_profile_config_is_skipped(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            (d / "a").mkdir(); (d / "a/config.yaml").write_text("x: 1\n")
+            (d / "b").mkdir(); (d / "b/config.yaml").symlink_to(d / "a/config.yaml")
+            self.assertEqual([n for n, _ in B.hermes_profiles(d)], ["a"])

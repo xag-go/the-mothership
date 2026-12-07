@@ -213,7 +213,7 @@ import time
 import urllib.parse
 
 VERSION = "3"
-RELEASE = "1.8.10"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.11"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -5461,6 +5461,12 @@ def yaml_children(lines, key):
     return out
 
 
+def gen_form(l):
+    """A YAML entry line without its --tool id: the same generated entry for another tool (a Hermes profile copied
+    from the main config keeps `--tool hermes`) or from an older release (no --tool) compares equal (1.8.11)."""
+    return re.sub(r', "--tool", "[^"]*"', "", l.strip())
+
+
 def yaml_apply(text, key, line):
     """Minimal-safe YAML edit: one line (`name: {flow map}` or `- item`) added as the first child of the
     top-level block `key:` (created at the end when missing). Refused (note) for anything else: a flow value
@@ -5475,13 +5481,13 @@ def yaml_apply(text, key, line):
     top0 = [i for i, l in enumerate(lines) if re.match(YAML_TOP.format(re.escape(key)), l)]
     block = yaml_children(lines, key)                             # direct children of `key:` only (never a prompt text)
     if any(lines[j].strip() == line.strip() for j in block):
-        olds = [j for j in block if prev != line and lines[j].strip() == prev.strip()]
+        olds = [j for j in block if lines[j].strip() != line.strip() and gen_form(lines[j]) == prev.strip()]
         if not olds:
             return None, None, None
         old = lines[olds[0]]                                      # both there (1.8.9 added a second line): drop the old
         del lines[olds[0]]
         return "\n".join(lines), {"insert": "", "replaced": old}, None
-    olds = [j for j in block if prev != line and lines[j].strip() == prev.strip()]
+    olds = [j for j in block if lines[j].strip() != line.strip() and gen_form(lines[j]) == prev.strip()]
     if olds:                                                      # the old generated entry: replace it in place
         old = lines[olds[0]]
         lines[olds[0]] = old[:len(old) - len(old.lstrip())] + line.strip()
@@ -5871,6 +5877,25 @@ def mcp_old_form(value, tid):
 def mcp_args(base, tool=None):
     """The command a tool runs to start this base's MCP server; --tool <id> names the connected tool."""
     return [str(base / "tools" / "brain.py"), "mcp", "--base", str(base), *(["--tool", tool] if tool else [])]
+
+
+HERMES_PROFILE_ID = re.compile(r"hermes-[a-z0-9][a-z0-9_-]*")     # 1.8.11: --tool id of one Hermes profile
+
+
+def hermes_profiles(profiles_dir):
+    """[(name, dir)] of each Hermes profile that has a config.yaml (1.8.11). Plain lower-case folder names only:
+    dot folders, symlinks and other names are skipped, so a profile id is always a valid HERMES_PROFILE_ID."""
+    root = pathlib.Path(profiles_dir)
+    if not root.is_dir() or root.is_symlink():
+        return []
+    out = []
+    for p in sorted(root.iterdir()):
+        cfg = p / "config.yaml"                          # a symlinked config.yaml would write another profile's file
+        if p.name.startswith(".") or p.is_symlink() or not p.is_dir() or cfg.is_symlink() or not cfg.is_file():
+            continue
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", p.name):
+            out.append((p.name, p))
+    return out
 
 
 def access_text(base):
@@ -6355,6 +6380,11 @@ class Connector:
             if mcp and (h / ".hermes/config.yaml").is_file():
                 add(".hermes/config.yaml", "mcp", fmt="yaml", key="mcp_servers",
                     line=f"{MCP_NAME}: {json.dumps(srv)}")
+            if mcp:                                   # 1.8.11: every profile gets its own entry, --tool hermes-<name>
+                for name, _ in hermes_profiles(h / ".hermes/profiles"):
+                    rel = f".hermes/profiles/{name}/config.yaml"
+                    psrv = {"command": "python3", "args": mcp_args(self.base, f"hermes-{name}")}
+                    add(rel, "mcp", fmt="yaml", key="mcp_servers", line=f"{MCP_NAME}: {json.dumps(psrv)}")
         elif key == ".config/goose":
             if mcp and (h / ".config/goose/config.yaml").is_file():
                 ext = {"type": "stdio", "name": MCP_NAME, "enabled": True, "cmd": "python3",
@@ -7457,7 +7487,8 @@ WATCH_BUILTIN = (
     ("qwen", ".qwen", ("QWEN.md",), 0),
     ("hermes", ".hermes/memories", ("*.md",), 0),
     ("hermes-facts", ".hermes", ("memory_store.db", "memory_store.db-wal", "SOUL.md"), 0),
-    ("hermes", ".hermes/profiles", ("*/memories/*.md", "*/memory_store.db", "*/memory_store.db-wal", "*/SOUL.md"), 2),
+    ("hermes", ".hermes/profiles", ("*/memories/*.md", "*/memory_store.db", "*/memory_store.db-wal", "*/SOUL.md",
+                                    "*/config.yaml"), 2),
     ("openclaw", ".openclaw/workspace", ("MEMORY.md", "USER.md", "DREAMS.md", "AGENTS.md", "memory/*.md"), 1),
     ("codex", ".codex/memories_v2", ("*.md",), 8),
     ("qwen", ".qwen/projects", ("*/memory/*.md", "*/memory/*/*.md"), 3),
@@ -9043,7 +9074,7 @@ def mcp_main(base, opts):
         return 1
     tid = opts.get("--tool", "unknown")
     ids = {_host_id(k) for k in TOOLS}
-    if tid != "unknown" and tid not in ids:
+    if tid != "unknown" and tid not in ids and not HERMES_PROFILE_ID.fullmatch(tid):     # 1.8.11: a profile id
         print(f"mcp: unknown --tool {tid}; use one of {', '.join(sorted(ids))}, or leave it out", file=sys.stderr)
         return 1
     try:
@@ -13057,6 +13088,15 @@ def doctor(base, strict=False):
         if var and not extra and default.is_dir() and not default.is_symlink() and not in_dir(default, d):
             rows.append(("WARN", f"{name}: {var} points to {home_rel(d, home)} but {home_rel(default, home)} exists "
                                  "too (split brain: a launcher without the variable made or kept it)"))
+    if connect_rec(base).get("mcp"):                   # 1.8.11: a Hermes profile missing our MCP entry is visible
+        for name, pdir in hermes_profiles(pathlib.Path(home) / tool_path(".hermes/profiles", home)):   # its own dir (HERMES_HOME)
+            cfg = pdir / "config.yaml"
+            lines = (read(cfg) or "").split("\n")
+            want = f'"--tool", "hermes-{name}"'
+            if not any(lines[j].strip().startswith(f"{MCP_NAME}:") and want in lines[j]
+                       for j in yaml_children(lines, "mcp_servers")):
+                rows.append(("WARN", f"Hermes profile {name}: no {MCP_NAME} MCP entry in {home_rel(cfg, home)} "
+                                     "(or not with --tool hermes-{name}; connect --mcp adds it)"))
     presets = {os.path.normpath(str(base / "engines" / n)) for n in reg_load(base, ENGINES_REG).get("preset") or {}}
     for key, d, where in configured_dirs(home):
         if os.path.realpath(d) in guarded:

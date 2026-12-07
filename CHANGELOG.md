@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.31 (2026-12-07)
+- Vendors Skeleton Base 1.8.11 (18a7f3b): every Hermes profile gets the base's MCP server with its own id
+  (`--tool hermes-<name>`), also profiles made later; doctor warns when a profile has no entry or a wrong id.
+
 ## v1.2.30 (2026-12-07)
 - Vendors Skeleton Base 1.8.10: re-connect replaces the older MCP entry in YAML configs (Hermes, Goose) instead of
   adding a second one, and cleans the duplicate that 1.8.9 left (only the direct entries under `mcp_servers` are
