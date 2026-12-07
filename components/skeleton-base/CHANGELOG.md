@@ -2,6 +2,13 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.10 - 2026-12-07
+
+- Re-connect replaces the MCP entry that an older release wrote in a YAML config (Hermes, Goose) with the new one
+  (with `--tool`), instead of adding a second line with the same name (YAML then kept the old one). A base that 1.8.9
+  already doubled is cleaned: the old line goes. An entry with the same name but other settings is left alone and
+  `connect` asks to fix it by hand.
+
 ## v1.8.9 - 2026-12-07
 
 Ideas from the biggest shared-memory projects on GitHub (mem0, Letta, Graphiti, OpenViking, claude-obsidian, sage-wiki,

@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.30 (2026-12-07)
+- Vendors Skeleton Base 1.8.10: re-connect replaces the older MCP entry in YAML configs (Hermes, Goose) instead of
+  adding a second one, and cleans the duplicate that 1.8.9 left; an end-to-end test covers it.
+
 ## v1.2.29 (2026-12-07)
 - Vendors Skeleton Base 1.8.9 (c290f99): any wiki page can say it is old (`status: superseded` + `superseded_by:`,
   `archived`, `valid_until:`) and lint checks it; a one-line `summary:` per page, shown in the index and the MCP;
