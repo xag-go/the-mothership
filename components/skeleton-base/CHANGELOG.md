@@ -2,6 +2,25 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.12 - 2026-12-09
+
+- New `recall` command: what past sessions (Claude Code, Codex) asked, changed and ended with, read from their own
+  transcripts. Plain index lines first, newest first; `recall --id ID` for one session; `recall --file PATH` for the
+  sessions that changed one file; `--days`, `--cwd` and `--limit` narrow the list.
+- The same lookup is an MCP tool `recall` (read-only), so an agent can ask without reading whole transcripts.
+- A small cache in `.brain/recall.json` keeps each transcript's summary. Only a file whose size or time changed is
+  read again. A broken cache is rebuilt; a read-only base still prints the results.
+- Agent hand-back messages ("Another Claude session sent a message") are no longer counted as your messages.
+- 0 tokens: no AI, no network. Transcripts are never copied into a wiki page, and secrets are removed from every line.
+
+- Secrets: a whole private key (`-----BEGIN ... PRIVATE KEY-----` to its END line, or to the end of the text when cut)
+  is removed from every printed or saved text, not only its first line.
+- `.brain/recall.json` (the recall cache) is git-ignored; new bases get it, and existing bases get it on the next init.
+- `recall --file` finds every file a session changed, not only the first 200; `recall --id` still lists the first 200.
+- `recall` counts an edit only when its result came back without an error.
+- `recall` shows a session's closing recap only when no message from you came after it.
+- A broken cache entry is rebuilt, not trusted. The cache format is now version 2, so an old cache is rebuilt once.
+
 ## v1.8.11 - 2026-12-07
 
 - Hermes profiles get the base MCP server too: each `~/.hermes/profiles/<name>/config.yaml` gets its own entry with

@@ -41,6 +41,11 @@ Daily use (run inside a base, or pass --root DIR)
   search --transcripts QUERY [--days N]
                                the AI tools' own transcripts (Claude Code, Codex): read-only, nothing copied or
                                indexed; --days N: only files changed in the last N days; secrets redacted
+  recall [QUERY] [--days N] [--cwd DIR] [--limit N]
+                               what past sessions (Claude Code, Codex) asked, changed and ended with, read from
+                               their transcripts: 0 tokens, read-only; a cache in .brain/recall.json
+  recall --id ID               one session's details (ID: the start of its id)
+  recall --file PATH           the sessions that changed that file
   check                        AGENTS.md size, pointer files, settings, registry
   check-public --words FILE [DIR]
                                before a public push: fail on secrets, emails, phone numbers and any
@@ -213,7 +218,7 @@ import time
 import urllib.parse
 
 VERSION = "3"
-RELEASE = "1.8.11"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.12"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -3143,7 +3148,11 @@ def fnorm(s):
     return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
 
 
+PEM_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S)
+
+
 def redact(text):
+    text = PEM_BLOCK.sub("[secret removed]", text)         # 1.8.12 review: the whole key, not only its first line
     for _, rx in SECRETS:
         text = rx.sub("[secret removed]", text)
     return text
@@ -8141,7 +8150,7 @@ SESSION_GLOBS = (("claude-code", ".claude/projects/*/*.jsonl"), ("codex", ".code
 
 
 SESSION_NOISE = re.compile(r"\A\s*(?:#\s*AGENTS\.md instructions|<[A-Za-z_][\w-]*>|\[frugal-bridge\]|"
-                           r"Caveat: The messages below)")       # what a tool puts in front of the user's words
+                           r"Caveat: The messages below|Another Claude session sent a message)")   # tool text, not the user's words (1.8.12: agent hand-backs)
 
 
 def _session_text(content):
@@ -8340,6 +8349,302 @@ def search_transcripts(home, query, days=None):
     n = len({h["file"] for h in hits})
     print(f"search: {len(hits)} hit(s) in {n} transcript(s)", file=sys.stderr)
     return 0 if hits else 1
+
+
+# ---------------------------------------------------------------- 1.8.12: recall (what past sessions did, 0 tokens)
+RECALL_CACHE = ".brain/recall.json"
+RECALL_EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")      # Claude Code tools that change a file
+RECALL_RECAP_TOOL = "mcp__ccd_turn__wrap_up"                        # Claude Code: the session's own closing recap
+RECALL_KEYS = ("id", "short", "tool", "start", "cwd", "title", "asked", "user_msgs", "user_n", "files", "files_n",
+               "prs", "end", "size_kb")
+PR_URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+")
+PATCH_FILE = re.compile(r"\*\*\* (?:Add|Update|Delete) File: ([^\n\\\"]+)")     # Codex apply_patch lines
+UUID_IN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+RECALL_MSGS_KEPT, RECALL_PRS_KEPT = 30, 20    # the digest keeps every changed file (review 2)
+RECALL_FILES_SHOWN, RECALL_VERSION = 200, 2                              # what `--id` lists; cache format version
+RECALL_USAGE = ("usage: recall [QUERY] [--days N] [--cwd DIR] [--limit N] | recall --id ID | recall --file PATH "
+                "(N and LIMIT are whole numbers, at least 1)")
+
+
+def recall_short_id(stem):
+    """The id shown in lists: 8 characters of the session's uuid (Codex: the last uuid in the file name), else of the
+    last part of the file name (1.8.12)."""
+    found = UUID_IN.findall(stem)
+    return (found[-1] if found else (re.split(r"[-_]", stem)[-1] or stem))[:8]
+
+
+def _recall_lines(f):
+    """The lines of one transcript, streamed; nothing when the file cannot be read (1.8.12)."""
+    try:
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            yield from fh
+    except OSError:
+        return
+
+
+def _recall_user_text(o):
+    """The user's own words in one transcript line, else None. Harness wrappers, tool results and Codex's second copy
+    of a user message (response item) are skipped, so a message is counted once (1.8.12)."""
+    got = transcript_line_text(o)
+    if not got or got[0] != "user":
+        return None
+    pl = o.get("payload") if isinstance(o.get("payload"), dict) else None
+    if pl is not None and pl.get("type") == "message":
+        return None
+    text = got[1]
+    if pl is None and isinstance(o.get("message"), dict):
+        text = _session_text(o["message"].get("content"))
+    return text if text.strip() and not SESSION_NOISE.match(text) else None
+
+
+def _recall_result_text(item):
+    c = item.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and isinstance(p.get("text"), str))
+    return ""
+
+
+def session_digest(f, tool, home):
+    """The digest of one transcript (1.8.12): read in one pass, line by line. Only what the index and the details
+    show is kept, each part redacted; the transcript itself is never copied. A Claude edit counts only when its
+    tool_result came back without an error; the recap counts only when no user message came after it (review)."""
+    f = pathlib.Path(f)
+    st = f.stat()
+    title, cwd = session_line(f, tool, home)
+    first, user_n, msgs, files, prs = None, 0, [], set(), []
+    pending = {}                       # Claude: tool_use id -> path of an edit whose result is not read yet
+    claude_recap, codex_done, last_text = None, None, ""
+    for line in _recall_lines(f):
+        if "/pull/" in line and len(prs) < RECALL_PRS_KEPT:
+            for u in PR_URL.findall(line):
+                if u not in prs and len(prs) < RECALL_PRS_KEPT:
+                    prs.append(u)
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        pl = o["payload"] if isinstance(o.get("payload"), dict) else {}
+        ut = _recall_user_text(o)
+        if ut is not None:
+            user_n += 1
+            first = ut if first is None else first
+            claude_recap = codex_done = None           # a real user message: the turn before it is not the last
+            if len(msgs) < RECALL_MSGS_KEPT:
+                msgs.append(ut)
+        got = transcript_line_text(o)
+        if got and got[0] == "assistant":
+            last_text = got[1]
+        content = o["message"].get("content") if isinstance(o.get("message"), dict) else None
+        for item in content if isinstance(content, list) else []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "tool_use":
+                inp = item["input"] if isinstance(item.get("input"), dict) else {}
+                if item.get("name") in RECALL_EDITS and isinstance(item.get("id"), str):
+                    p = inp.get("file_path") or inp.get("notebook_path")
+                    if isinstance(p, str) and p.strip():
+                        pending[item["id"]] = p.strip()
+                if item.get("name") == RECALL_RECAP_TOOL and isinstance(inp.get("recap"), str):
+                    claude_recap = inp["recap"]
+            elif item.get("type") == "tool_result":
+                tid = item.get("tool_use_id")
+                p = pending.pop(tid, None) if isinstance(tid, str) else None
+                failed = item.get("is_error") is True or \
+                    _recall_result_text(item).lstrip().startswith("<tool_use_error>")
+                if p and not failed:
+                    files.add(p)
+        pt = pl.get("type")
+        if pt == "task_complete" and isinstance(pl.get("last_agent_message"), str) \
+                and pl["last_agent_message"].strip():
+            codex_done = pl["last_agent_message"]
+        if pt == "agent_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
+            last_text = pl["message"]
+        item = pl.get("item") if isinstance(pl.get("item"), dict) else {}
+        if pt == "item_completed" and item.get("type") == "FileChange" and isinstance(item.get("changes"), dict):
+            files.update(k.strip() for k in item["changes"] if isinstance(k, str) and k.strip())
+        if pt in ("custom_tool_call", "function_call"):
+            for key in ("input", "arguments"):
+                v = pl.get(key)
+                if isinstance(v, str) and "File:" in v:
+                    files.update(p.strip() for p in PATCH_FILE.findall(v) if p.strip())
+    end = (codex_done if tool == "codex" else claude_recap) or last_text
+    paths = sorted({redact(home_rel(p, home)) if os.path.isabs(p) else redact(p) for p in files})
+    return {"id": f.stem, "short": recall_short_id(f.stem), "tool": tool,
+            "start": session_time(f, st.st_mtime), "cwd": cwd or "", "title": title,
+            "asked": redact(_task_title(first or ""))[:500],
+            "user_msgs": [" ".join(redact(m).split())[:160] for m in msgs], "user_n": user_n,
+            "files": paths, "files_n": len(paths), "prs": prs,
+            "end": redact(end)[:800], "size_kb": st.st_size // 1024}
+
+
+def _recall_valid(d):
+    """A digest read back from the cache has the right field types; anything else is rebuilt (1.8.12 review)."""
+    if not isinstance(d, dict) or not all(k in d for k in RECALL_KEYS):
+        return False
+    strs = all(isinstance(d[k], str) for k in ("id", "short", "tool", "cwd", "title", "asked", "end"))
+    lists = all(isinstance(d[k], list) and all(isinstance(x, str) for x in d[k]) for k in ("files", "user_msgs", "prs"))
+    ints = all(isinstance(d[k], int) and not isinstance(d[k], bool) for k in ("user_n", "files_n", "size_kb"))
+    start = isinstance(d["start"], (int, float)) and not isinstance(d["start"], bool)
+    try:
+        start = start and bool(dt.datetime.fromtimestamp(d["start"]))
+    except (OverflowError, OSError, ValueError):
+        start = False
+    return strs and lists and ints and start
+
+
+def recall_digests(root, home):
+    """Every transcript's digest, newest first (1.8.12). The cache .brain/recall.json keeps each file's digest keyed by
+    its path with size and mtime: only changed files are read again, and the entry of a file that is gone is dropped.
+    A corrupt cache is rebuilt silently; a cache that cannot be written (read-only base) costs nothing."""
+    cache_path = pathlib.Path(root) / RECALL_CACHE
+    old = {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("v") == RECALL_VERSION and isinstance(data.get("files"), dict):
+            old = data["files"]
+    except (OSError, ValueError):
+        old = {}
+    new, digests, dirty = {}, [], False
+    for tool, pat in SESSION_GLOBS:
+        for f in tool_glob(home, pat):
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            key, ent = str(f), old.get(str(f))
+            same = isinstance(ent, dict) and ent.get("size") == st.st_size and ent.get("mtime") == st.st_mtime
+            d = ent.get("digest") if same else None
+            if not _recall_valid(d):
+                try:
+                    d = session_digest(f, tool, home)
+                except OSError:
+                    continue
+                dirty = True
+            new[key] = {"size": st.st_size, "mtime": st.st_mtime, "digest": d}
+            digests.append(d)
+    if dirty or len(new) != len(old):
+        try:
+            atomic_write(cache_path, json.dumps({"v": RECALL_VERSION, "files": new}, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+    digests.sort(key=lambda d: d["start"], reverse=True)
+    return digests
+
+
+def _recall_canon(p, home, base_dir=None):
+    """An absolute, normal path: `~/` is the home, a relative path is taken from base_dir (or the process folder)."""
+    p = str(p)
+    if p == "~" or p.startswith("~/"):
+        p = str(home) + p[1:]
+    elif not os.path.isabs(p) and base_dir:
+        p = os.path.join(base_dir, p)
+    return os.path.normpath(os.path.abspath(p))
+
+
+def _recall_under(path, folder):
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _recall_line(d):
+    when = dt.datetime.fromtimestamp(d["start"]).strftime("%Y-%m-%d %H:%M")
+    title = " ".join(redact(d["title"]).split())[:70]
+    end = " ".join(redact(d["end"]).split())[:100]
+    return redact(f"{when} | {d['tool']} | {d['short']} | {title} | {d['files_n']} files | {end}")
+
+
+def _recall_details(d):
+    when = dt.datetime.fromtimestamp(d["start"]).strftime("%Y-%m-%d %H:%M")
+    out = [d["title"], f"id: {d['id']} | {d['tool']} | {when} | {d['cwd'] or '-'} | {d['size_kb']} KB", "",
+           "Asked:", d["asked"] or "-", "",
+           f"Your messages ({len(d['user_msgs'])} shown of {d['user_n']}):"]
+    out += [f"{i}. {m}" for i, m in enumerate(d["user_msgs"], 1)] or ["-"]
+    shown = d["files"][:RECALL_FILES_SHOWN]
+    out += ["", f"Files changed ({d['files_n']} in all, {len(shown)} shown):"]
+    out += [f"- {p}" for p in shown] or ["-"]
+    out += ["", "PRs:"] + ([f"- {u}" for u in d["prs"]] or ["-"])
+    out += ["", "End:", d["end"] or "-"]
+    return redact("\n".join(out))
+
+
+def recall_text(root, home, query="", days=None, cwd=None, file=None, ident=None, limit=20):
+    """(text, found) for the recall command, shared by the CLI and the MCP tool (1.8.12). Three modes: `ident` gives one
+    session's details (an ambiguous prefix lists the candidates, found False); `file` lists the sessions that changed
+    that file; otherwise index lines filtered by query words, days and cwd, newest first."""
+    digests = recall_digests(root, home)
+    if ident is not None:
+        hits = [d for d in digests if d["id"].startswith(ident) or d["short"].startswith(ident)]
+        if not hits:
+            return f"no session id starts with {ident}", False
+        if len(hits) > 1:
+            return "\n".join([f"{ident} matches {len(hits)} sessions, give a longer id:"]
+                             + [_recall_line(d) for d in hits]), False
+        return _recall_details(hits[0]), True
+    if file is not None:
+        target = _recall_canon(file, home)
+        hits = []
+        for d in digests:
+            base_dir = _recall_canon(d["cwd"], home) if d["cwd"] else None
+            if any(_recall_canon(p, home, base_dir) == target for p in d["files"]):
+                hits.append(d)
+    else:
+        words = fnorm(query).split()
+        cutoff = time.time() - days * 86400 if days else None
+        folder = _recall_canon(cwd, home) if cwd else None
+        hits = []
+        for d in digests:
+            if cutoff is not None and d["start"] < cutoff:
+                continue
+            if folder is not None and not (d["cwd"] and _recall_under(_recall_canon(d["cwd"], home), folder)):
+                continue
+            if words and not all(w in fnorm(" ".join([d["title"], d["asked"], *d["user_msgs"], d["end"], *d["files"]]))
+                                 for w in words):
+                continue
+            hits.append(d)
+    hits = hits[:limit]
+    if not hits:
+        return "no session matches", False
+    return "\n".join([_recall_line(d) for d in hits] + ["details: brain.py recall --id <shortid>"]), True
+
+
+def recall_main(root, home, args):
+    """`recall [QUERY] [--days N] [--cwd DIR] [--limit N] | recall --id ID | recall --file PATH` (1.8.12).
+    Exit 0 when something is printed, 1 when nothing is found or the arguments are wrong."""
+    opts, words, i = {"days": None, "cwd": None, "limit": 20, "id": None, "file": None}, [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--days", "--cwd", "--limit", "--id", "--file"):
+            if i + 1 >= len(args):
+                print(RECALL_USAGE); return 1
+            v = args[i + 1]
+            if a in ("--days", "--limit"):
+                try:
+                    v = int(v)
+                except ValueError:
+                    print(RECALL_USAGE); return 1
+                if v < 1:
+                    print(RECALL_USAGE); return 1
+            opts[a[2:]] = v
+            i += 2
+        elif a.startswith("--"):
+            print(RECALL_USAGE); return 1
+        else:
+            words.append(a)
+            i += 1
+    if (opts["id"] is not None or opts["file"] is not None) and (words or opts["days"] or opts["cwd"]):
+        print(RECALL_USAGE); return 1
+    if opts["id"] is not None and (opts["id"] == "" or opts["file"] is not None):
+        print(RECALL_USAGE); return 1
+    if opts["file"] is not None and opts["file"] == "":
+        print(RECALL_USAGE); return 1
+    text, found = recall_text(root, home, query=" ".join(words), days=opts["days"], cwd=opts["cwd"],
+                              file=opts["file"], ident=opts["id"], limit=opts["limit"])
+    print(text)
+    return 0 if found else 1
+
 
 
 def prune_preview_row(base, home=None):
@@ -8822,6 +9127,16 @@ class McpServer:
              "description": "Without arguments: the pages of wiki/me/. With `page`: that page's text.",
              "inputSchema": s(page={"type": "string", "description": "page name, e.g. who-i-am"}),
              "annotations": {"readOnlyHint": True}},
+            {"name": "recall", "title": "What past sessions did",
+             "description": "What past agent sessions (Claude Code, Codex) asked, changed and ended with, from their own "
+                            "transcripts, 0 tokens. Without id: short index lines; with id: one session's details; "
+                            "with file: sessions that changed that file.",
+             "inputSchema": s(query={"type": "string", "maxLength": 500, "description": "words all of which must match"},
+                              id={"type": "string", "description": "the start of a session id (from the index)"},
+                              file={"type": "string", "description": "a file path (absolute, ~/ or relative)"},
+                              days={"type": "integer", "minimum": 1, "maximum": 3650},
+                              limit={"type": "integer", "minimum": 1, "maximum": 50}),
+             "annotations": {"readOnlyHint": True}},
             {"name": "plans", "title": "Plans register",
              "description": "Every open plan of the base (plans/, projects/*/PLAN.md) with status, owner, Left "
                             "count and Needs, built now.", "inputSchema": s(),
@@ -8935,6 +9250,27 @@ class McpServer:
 
     def t_plans(self, a):
         return plans_text(self.base)
+
+    def t_recall(self, a):
+        q = a.get("query", "")
+        if not isinstance(q, str) or len(q) > 500:
+            raise ToolError("query must be text of 500 characters at most")
+        for k in ("id", "file"):
+            if k in a and (not isinstance(a[k], str) or not a[k].strip()):
+                raise ToolError(f"{k} must be a non-empty text")
+        if "id" in a and "file" in a or ("id" in a or "file" in a) and (q or "days" in a):
+            raise ToolError("id and file are used alone: give either id, or file, or a query with days/limit")
+
+        def whole(name, lo, hi, default):
+            v = a.get(name, default)
+            if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+                raise ToolError(f"{name} must be a whole number from {lo} to {hi}")
+            return v
+        days = whole("days", 1, 3650, None) if "days" in a else None
+        limit = whole("limit", 1, 50, 20)
+        text, found = recall_text(self.base, home_dir(), query=q, days=days, file=a.get("file"),
+                                  ident=a.get("id"), limit=limit)
+        return text
 
     def t_read_page(self, a):
         f = self.safe(a.get("path"))
@@ -14737,6 +15073,8 @@ def main(argv):
         return build_map(root, force="--force" in args)[0]
     if cmd == "brief":
         return brief(root, full="--short" not in args)
+    if cmd == "recall":
+        return recall_main(root, home_dir(), args)
     if cmd == "search":
         words = [a for a in args if a != "--transcripts"]
         if "--days" in words:                                   # 1.8.4: only with --transcripts

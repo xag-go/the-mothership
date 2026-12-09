@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.32 (2026-12-09)
+- Vendors Skeleton Base 1.8.12 (07cd1f3): new `recall` command and MCP tool: what past Claude Code and Codex
+  sessions asked, changed and ended with, from their own transcripts, 0 tokens; `--id`, `--file` (who changed a file).
+  Whole private keys are now removed by redaction; the recall cache is git-ignored.
+
 ## v1.2.31 (2026-12-07)
 - Vendors Skeleton Base 1.8.11 (18a7f3b): every Hermes profile gets the base's MCP server with its own id
   (`--tool hermes-<name>`), also profiles made later; doctor warns when a profile has no entry or a wrong id.

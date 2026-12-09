@@ -3170,7 +3170,7 @@ class McpTests(Base):
         s.send({"jsonrpc": "2.0", "method": "notifications/initialized"})          # no reply to a notification
         self.assertEqual(s.call("ping")["result"], {})
         tools = {t["name"]: t for t in s.call("tools/list")["result"]["tools"]}
-        self.assertEqual(sorted(tools), ["list_pages", "me", "now", "plans", "read_page", "recent", "save_note", "search", "whoami"])
+        self.assertEqual(sorted(tools), ["list_pages", "me", "now", "plans", "read_page", "recall", "recent", "save_note", "search", "whoami"])
         for t in tools.values():
             self.assertEqual(t["inputSchema"]["type"], "object")
         text, err = s.tool("search", query="zebra-project")
@@ -7040,7 +7040,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.11")
+        self.assertEqual(B.RELEASE, "1.8.12")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8044,6 +8044,292 @@ class SearchTranscriptTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "--days needs --transcripts")
 
 
+# ---------------------------------------------------------------- 1.8.12: recall (past sessions, 0 tokens)
+class RecallTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="skb-recall-"))
+        self.addCleanup(force_rmtree, self.tmp)
+        self.home = self.tmp / "home"
+        self.base = self.tmp / "base"
+        self.base.mkdir()
+        h = self.home
+        key = "sk-" + "abcdefghijklmnopqrstuvwxyz123"
+        (h / ".claude/projects/-code").mkdir(parents=True)
+        (h / ".codex/sessions/2026/11/01").mkdir(parents=True)
+        for d in ("code", "docs", "other"):
+            (h / d).mkdir()
+        ts = "2026-12-02T10:00:00Z"
+        self.claude_a = h / ".claude/projects/-code/aaaaaaaa-1111-2222-3333-444444444444.jsonl"
+        lines_a = [
+            {"type": "user", "cwd": str(h / "code"), "message": {"role": "user", "content": f"Fix the pricing page, key {key}"}, "timestamp": ts},
+            {"type": "user", "message": {"role": "user", "content": "<command-name>/clear</command-name>"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(h / "code/pricing.md")}},
+                {"type": "tool_use", "id": "e2", "name": "MultiEdit", "input": {"file_path": str(h / "code/app.py")}},
+                {"type": "tool_use", "id": "e3", "name": "NotebookEdit", "input": {"notebook_path": str(h / "code/n.ipynb")}},
+                {"type": "tool_use", "id": "e4", "name": "Write", "input": {"file_path": str(h / "code/new.txt")}},
+                {"type": "tool_use", "id": "e5", "name": "Edit", "input": {"file_path": str(h / "code/failed.md")}},
+                {"type": "tool_use", "id": "e6", "name": "Edit", "input": {"file_path": str(h / "code/unanswered.md")}}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "e2", "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "e3", "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "e4", "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "e5", "is_error": True,
+                 "content": "<tool_use_error>File does not exist.</tool_use_error>"}]}},
+            {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "Fix the pricing page"}]}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "PR opened: https://github.com/acme/site/pull/42"}]}},
+            {"type": "user", "message": {"role": "user", "content": "Also add a test"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "mcp__ccd_turn__wrap_up", "input": {"recap": "Pricing page done, PR 42 open"}}]}},
+        ]
+        self.claude_a.write_text("\n".join(json.dumps(o) for o in lines_a) + "\n")
+        self.claude_c = h / ".claude/projects/-code/cccccccc-1111-2222-3333-444444444444.jsonl"
+        lines_c = [
+            {"type": "user", "cwd": str(h / "other"), "message": {"role": "user", "content": "Second task about invoices"}, "timestamp": ts},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Invoices reviewed, nothing to change"}]}},
+        ]
+        self.claude_c.write_text("\n".join(json.dumps(o) for o in lines_c) + "\n")
+        self.claude_4 = h / ".claude/projects/-code/aaaa9999-0000-0000-0000-000000000000.jsonl"
+        self.claude_4.write_text(json.dumps({"type": "user", "cwd": str(h / "other"),
+                                             "message": {"role": "user", "content": "Old stray session"}}) + "\n")
+        self.codex = h / ".codex/sessions/2026/11/01/rollout-2026-11-01T09-00-00-0123abcd-1111-2222-3333-444444444444.jsonl"
+        codex = [
+            {"timestamp": "2026-11-01T09:00:00Z", "payload": {"type": "session_meta", "cwd": str(h / "docs")}},
+            {"timestamp": "2026-11-01T09:00:01Z", "payload": {"type": "user_message", "message": "Update the docs for Alpha"}},
+            {"timestamp": "2026-11-01T09:00:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Update the docs for Alpha"}]}},
+            {"timestamp": "2026-11-01T09:00:02Z", "payload": {"type": "custom_tool_call", "name": "apply_patch", "input":
+                "*** Begin Patch\n*** Update File: " + str(h / "docs/alpha.md") + "\n*** Add File: " + str(h / "docs/new.md") + "\n*** End Patch"}},
+            {"timestamp": "2026-11-01T09:00:03Z", "payload": {"type": "function_call", "name": "shell", "arguments":
+                json.dumps({"input": "*** Delete File: " + str(h / "docs/gone.md") + "\n"})}},
+            {"timestamp": "2026-11-01T09:00:04Z", "payload": {"type": "item_completed", "item": {"type": "FileChange",
+                "changes": {str(h / "docs/beta.md"): {"type": "update"}}}}},
+            {"timestamp": "2026-11-01T09:00:05Z", "payload": {"type": "agent_message", "message": "Working on it"}},
+            {"timestamp": "2026-11-01T09:00:06Z", "payload": {"type": "task_complete", "last_agent_message":
+                "Docs updated for Alpha, see https://github.com/acme/docs/pull/7 and key sk-" + "abcdefghijklmnopqrstuvwxyz456"}},
+        ]
+        self.codex.write_text("\n".join(json.dumps(o) for o in codex) + "\n")
+        old = time.time() - 30 * 86400
+        os.utime(self.codex, (old, old))
+
+    def digest(self, f, tool):
+        return B.session_digest(f, tool, self.home)
+
+    def test_claude_digest(self):
+        d = self.digest(self.claude_a, "claude-code")
+        self.assertEqual((d["id"], d["short"], d["tool"]), ("aaaaaaaa-1111-2222-3333-444444444444", "aaaaaaaa", "claude-code"))
+        self.assertTrue(d["asked"].startswith("Fix the pricing page"))
+        self.assertNotIn("sk-abcdefghijklmnop", d["asked"])
+        self.assertIn("[secret removed]", d["asked"])
+        self.assertEqual(d["user_n"], 2, "noise line and tool_result line are not user messages")
+        self.assertEqual(d["user_msgs"][-1], "Also add a test")
+        self.assertEqual(d["files"], ["~/code/app.py", "~/code/n.ipynb", "~/code/new.txt", "~/code/pricing.md"])
+        self.assertEqual(d["files_n"], 4)
+        self.assertFalse(any("failed.md" in x or "unanswered.md" in x for x in d["files"]),
+                         "an edit that failed, or has no result, is not a change")
+        self.assertEqual(d["prs"], ["https://github.com/acme/site/pull/42"])
+        self.assertEqual(d["end"], "Pricing page done, PR 42 open")
+        self.assertEqual(d["cwd"], "~/code")
+
+    def test_claude_end_falls_back_to_last_text(self):
+        d = self.digest(self.claude_c, "claude-code")
+        self.assertEqual(d["end"], "Invoices reviewed, nothing to change")
+        self.assertEqual((d["files"], d["files_n"], d["prs"]), ([], 0, []))
+
+    def test_codex_digest(self):
+        d = self.digest(self.codex, "codex")
+        self.assertEqual((d["id"], d["short"]), (self.codex.stem, "0123abcd"))
+        self.assertEqual(d["user_n"], 1, "the response copy of a user message is not counted twice")
+        self.assertEqual(d["files"], ["~/docs/alpha.md", "~/docs/beta.md", "~/docs/gone.md", "~/docs/new.md"])
+        self.assertEqual(d["prs"], ["https://github.com/acme/docs/pull/7"])
+        self.assertTrue(d["end"].startswith("Docs updated for Alpha"))
+        self.assertIn("[secret removed]", d["end"])
+        self.assertNotIn("sk-abcdefghijklmnop", d["end"])
+
+    def test_query_cwd_days_and_index_format(self):
+        text, found = B.recall_text(self.base, self.home, query="pricing")
+        self.assertTrue(found)
+        index = text.splitlines()
+        self.assertRegex(index[0], r"^\d{4}-\d\d-\d\d \d\d:\d\d \| claude-code \| aaaaaaaa \| .* \| 4 files \| Pricing page done")
+        self.assertEqual(index[-1], "details: brain.py recall --id <shortid>")
+        self.assertEqual(len(index), 2)
+        self.assertEqual(B.recall_text(self.base, self.home, query="invoices")[0].splitlines()[0].split(" | ")[2], "cccccccc")
+        self.assertEqual(B.recall_text(self.base, self.home, query="alpha docs")[1], True)
+        self.assertEqual(B.recall_text(self.base, self.home, query="zebra")[1], False)
+        self.assertEqual(B.recall_text(self.base, self.home, query="pricing", limit=0)[1], False)
+        d_text, _ = B.recall_text(self.base, self.home, days=7)
+        self.assertNotIn("0123abcd", d_text, "the Codex file's start is 2026-11-01, older than 7 days")
+        self.assertIn("claude-code", d_text)
+        c_text, _ = B.recall_text(self.base, self.home, cwd=str(self.home / "code"))
+        self.assertEqual(len(c_text.splitlines()) - 1, 1)
+        all_text, _ = B.recall_text(self.base, self.home, cwd=str(self.home))
+        self.assertEqual(len(all_text.splitlines()) - 1, 4)
+
+    def test_id_details_and_ambiguous_prefix(self):
+        text, found = B.recall_text(self.base, self.home, ident="aaaaaaaa")
+        self.assertTrue(found)
+        for k in ("Asked:", "Your messages (2 shown of 2):", "1. Fix the pricing page", "Files changed (4 in all, 4 shown):",
+                  "- ~/code/app.py", "PRs:", "- https://github.com/acme/site/pull/42", "End:", "Pricing page done"):
+            self.assertIn(k, text)
+        text, found = B.recall_text(self.base, self.home, ident="aaaa")
+        self.assertFalse(found)
+        self.assertIn("matches 2 sessions", text)
+        self.assertFalse(B.recall_text(self.base, self.home, ident="zzzz")[1])
+        self.assertIn("0123abcd", B.recall_text(self.base, self.home, ident="0123")[0].splitlines()[1])
+
+    def test_file_match_absolute_home_and_relative(self):
+        text, found = B.recall_text(self.base, self.home, file=str(self.home / "code/app.py"))
+        self.assertEqual([l.split(" | ")[2] for l in text.splitlines()[:-1]], ["aaaaaaaa"])
+        self.assertEqual(B.recall_text(self.base, self.home, file="~/docs/beta.md", ident=None)[1], True)
+        self.assertTrue(B.recall_text(self.base, self.home, file="~/docs/gone.md")[1])
+        self.assertFalse(B.recall_text(self.base, self.home, file="~/docs/nothing.md")[1])
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        os.chdir(self.home / "code")
+        self.assertTrue(B.recall_text(self.base, self.home, file="pricing.md")[1])
+
+    def test_cache_reuse_invalidation_and_drop(self):
+        cache = self.base / ".brain/recall.json"
+        first = B.recall_digests(self.base, self.home)
+        self.assertEqual(len(first), 4)
+        self.assertTrue(cache.is_file())
+        with mock.patch.object(B, "session_digest", wraps=B.session_digest) as spy:
+            again = B.recall_digests(self.base, self.home)
+        self.assertEqual(spy.call_count, 0, "unchanged files are not read again")
+        self.assertEqual(again, first)
+        time.sleep(0.01)
+        self.claude_a.write_text(self.claude_a.read_text() + json.dumps(
+            {"type": "user", "message": {"role": "user", "content": "One more thing"}}) + "\n")
+        with mock.patch.object(B, "session_digest", wraps=B.session_digest) as spy:
+            changed = B.recall_digests(self.base, self.home)
+        self.assertEqual(spy.call_count, 1, "only the changed file is read again")
+        self.assertEqual(next(d for d in changed if d["short"] == "aaaaaaaa")["user_n"], 3)
+        self.claude_4.unlink()
+        B.recall_digests(self.base, self.home)
+        self.assertNotIn(str(self.claude_4), json.loads(cache.read_text())["files"])
+
+    def test_corrupt_cache_rebuilds_and_read_only_base_still_prints(self):
+        cache = self.base / ".brain/recall.json"
+        cache.parent.mkdir()
+        cache.write_text("{not json")
+        self.assertEqual(len(B.recall_digests(self.base, self.home)), 4)
+        self.assertEqual(json.loads(cache.read_text())["v"], B.RECALL_VERSION)
+        ro = self.tmp / "ro"
+        ro.mkdir()
+        (ro / ".brain").write_text("a file, so the cache folder cannot be made")
+        self.assertTrue(B.recall_text(ro, self.home, query="pricing")[1])
+
+    def test_mcp_tool_listed_read_only_and_returns_text(self):
+        srv = B.McpServer(self.base)
+        tool = next(t for t in srv.tools() if t["name"] == "recall")
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+        with mock.patch.object(B, "home_dir", return_value=self.home):
+            text = srv.t_recall({"query": "pricing"})
+            self.assertIn("aaaaaaaa", text)
+            self.assertIn("Files changed", srv.t_recall({"id": "aaaaaaaa"}))
+            self.assertIn("aaaaaaaa", srv.t_recall({"file": "~/code/pricing.md"}))
+            self.assertEqual(srv.t_recall({"query": "zebra"}), "no session matches")
+            for bad in ({"days": 0}, {"limit": 51}, {"id": ""}, {"id": "a", "file": "x"}):
+                with self.assertRaises(B.ToolError):
+                    srv.t_recall(bad)
+            res = srv.dispatch("tools/call", {"name": "recall", "arguments": {"query": "invoices"}})
+            self.assertIn("cccccccc", res["content"][0]["text"])
+            self.assertFalse(res["isError"])
+
+    def test_cli_arguments_output_and_read_only(self):
+        before = tree(self.home)
+        env = {"HOME": str(self.home)}
+        r = run(BRAIN, "recall", "pricing", "--root", str(self.base), env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("aaaaaaaa", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith("details: brain.py recall --id <shortid>"))
+        self.assertEqual(tree(self.home), before, "read-only on the transcripts")
+        self.assertEqual(run(BRAIN, "recall", "aaaa", "--root", str(self.base), env=env).returncode, 1, "ambiguous")
+        self.assertEqual(run(BRAIN, "recall", "--id", "aaaaaaaa", "--root", str(self.base), env=env).returncode, 0)
+        self.assertEqual(run(BRAIN, "recall", "--file", "~/code/app.py", "--root", str(self.base), env=env).returncode, 0)
+        self.assertEqual(run(BRAIN, "recall", "zebra", "--root", str(self.base), env=env).returncode, 1)
+        for bad in (["--days", "0"], ["--days", "x"], ["--limit", "0"], ["--id"], ["--bogus"],
+                    ["--id", "a", "--file", "b"], ["--id", "aaaa", "pricing"], ["--id", ""]):
+            r = run(BRAIN, "recall", *bad, "--root", str(self.base), env=env)
+            self.assertEqual(r.returncode, 1, (bad, r.stdout, r.stderr))
+            self.assertIn("usage: recall", r.stdout, bad)
+
+
+    def test_pem_private_key_is_one_marker(self):
+        pem = "-----BEGIN" + " RSA PRIVATE KEY-----\nMIIBOgIBAAJBAK\nabcdef\n-----END" + " RSA PRIVATE KEY-----"
+        self.assertEqual(B.redact("before\n" + pem + "\nafter"), "before\n[secret removed]\nafter")
+        self.assertEqual(B.redact("x " + "-----BEGIN" + " PRIVATE KEY-----\nMIIBcut"), "x [secret removed]")
+        pem_file = self.home / ".claude/projects/-code/dddddddd-1111-2222-3333-444444444444.jsonl"
+        pem_file.write_text(json.dumps({"type": "user", "message": {"role": "user", "content":
+                                        "Here is the key " + pem + " please use it"}}) + "\n"
+                            + json.dumps({"type": "user", "message": {"role": "user", "content":
+                                          "Second message " + "-----BEGIN" + " OPENSSH PRIVATE KEY-----\nZZZ"}}) + "\n")
+        d = self.digest(pem_file, "claude-code")
+        self.assertNotIn("MIIB", d["asked"] + " ".join(d["user_msgs"]))
+        self.assertNotIn("BEGIN", d["asked"] + " ".join(d["user_msgs"]))
+        self.assertNotIn("ZZZ", " ".join(d["user_msgs"]))
+
+    def test_all_changed_files_kept_and_shown_capped(self):
+        f = self.home / ".claude/projects/-code/eeeeeeee-1111-2222-3333-444444444444.jsonl"
+        lines = []
+        for i in range(250):
+            lines.append({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"w{i}", "name": "Write", "input": {"file_path": str(self.home / f"many/f{i}.md")}}]}})
+            lines.append({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"w{i}", "content": "ok"}]}})
+        f.write_text("\n".join(json.dumps(o) for o in lines) + "\n")
+        d = self.digest(f, "claude-code")
+        self.assertEqual((d["files_n"], len(d["files"])), (250, 250))
+        text, found = B.recall_text(self.base, self.home, file=str(self.home / "many/f249.md"))
+        self.assertTrue(found)
+        self.assertIn("eeeeeeee", text)
+        details, _ = B.recall_text(self.base, self.home, ident="eeeeeeee")
+        self.assertIn("Files changed (250 in all, 200 shown):", details)
+        self.assertEqual(details.count("\n- ~/many/"), 200)
+
+    def test_recap_counts_only_for_the_latest_turn(self):
+        f = self.home / ".claude/projects/-code/ffffffff-1111-2222-3333-444444444444.jsonl"
+        f.write_text("\n".join(json.dumps(o) for o in [
+            {"type": "user", "message": {"role": "user", "content": "First"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "mcp__ccd_turn__wrap_up", "input": {"recap": "Old recap"}}]}},
+            {"type": "user", "message": {"role": "user", "content": "Keep going"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Looking at it"}]}},
+        ]) + "\n")
+        self.assertEqual(self.digest(f, "claude-code")["end"], "Looking at it")
+        g = self.home / ".codex/sessions/2026/11/01/rollout-2026-11-01T10-00-00-aaaa0000-1111-2222-3333-444444444444.jsonl"
+        g.write_text("\n".join(json.dumps(o) for o in [
+            {"payload": {"type": "user_message", "message": "One"}},
+            {"payload": {"type": "task_complete", "last_agent_message": "Done one"}},
+            {"payload": {"type": "user_message", "message": "Two"}},
+            {"payload": {"type": "agent_message", "message": "Still working"}},
+        ]) + "\n")
+        self.assertEqual(self.digest(g, "codex")["end"], "Still working")
+
+    def test_gitignore_lists_the_recall_cache(self):
+        self.assertIn(".brain/recall.json", (REPO / ".gitignore").read_text().splitlines())
+        with tempfile.TemporaryDirectory(prefix="skb-gi-") as d:
+            subprocess.run(["git", "init", "-q", d], check=True)
+            shutil.copy(REPO / ".gitignore", pathlib.Path(d) / ".gitignore")
+            r = subprocess.run(["git", "-C", d, "check-ignore", "-q", ".brain/recall.json"])
+            self.assertEqual(r.returncode, 0, "git must ignore the cache")
+
+    def test_cache_with_wrong_types_is_rebuilt(self):
+        cache = self.base / ".brain/recall.json"
+        B.recall_digests(self.base, self.home)
+        data = json.loads(cache.read_text())
+        key = str(self.claude_a)
+        data["files"][key]["digest"]["start"] = None
+        data["files"][str(self.claude_c)]["digest"]["files"] = "not a list"
+        cache.write_text(json.dumps(data))
+        with mock.patch.object(B, "session_digest", wraps=B.session_digest) as spy:
+            digests = B.recall_digests(self.base, self.home)
+        self.assertEqual(spy.call_count, 2, "the two broken entries are read again, the rest is reused")
+        self.assertTrue(all(isinstance(d["start"], (int, float)) for d in digests))
+        self.assertTrue(all(isinstance(d["files"], list) for d in digests))
+        self.assertEqual(json.loads(cache.read_text())["v"], B.RECALL_VERSION)
+
+
 class MemoryNoteTests(Base):
     def test_template_and_agents_rule(self):
         t = (REPO / "templates/memory-note.md").read_text()
@@ -8185,7 +8471,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.11")
+        self.assertEqual(B.RELEASE, "1.8.12")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8372,7 +8658,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.11")
+        self.assertEqual(B.RELEASE, "1.8.12")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
@@ -9550,3 +9836,48 @@ class HermesProfilesReviewTests(unittest.TestCase):
             (d / "a").mkdir(); (d / "a/config.yaml").write_text("x: 1\n")
             (d / "b").mkdir(); (d / "b/config.yaml").symlink_to(d / "a/config.yaml")
             self.assertEqual([n for n, _ in B.hermes_profiles(d)], ["a"])
+
+
+class SessionNoiseHandbackTests(unittest.TestCase):
+    def test_agent_handback_is_not_a_user_message(self):
+        self.assertTrue(B.SESSION_NOISE.match("Another Claude session sent a message:\n<agent-message>x"))
+        self.assertIsNone(B.SESSION_NOISE.match("dir dakchy li ban lik"))
+
+
+
+class RecallReview2Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="skb-recall2-"))
+        self.addCleanup(force_rmtree, self.tmp)
+
+    def test_non_string_tool_result_id_is_ignored(self):
+        f = self.tmp / "dddddddd-1111-2222-3333-444444444444.jsonl"
+        lines = [{"type": "user", "message": {"role": "user", "content": "go"}},
+                 {"type": "assistant", "message": {"role": "assistant", "content": [
+                     {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "/x/a.md"}}]}},
+                 {"type": "user", "message": {"role": "user", "content": [
+                     {"type": "tool_result", "tool_use_id": ["e1"], "content": "ok"},
+                     {"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}]
+        f.write_text("\n".join(json.dumps(o) for o in lines) + "\n")
+        d = B.session_digest(f, "claude-code", self.tmp)
+        self.assertEqual(d["files_n"], 1)
+
+    def test_all_changed_files_kept(self):
+        f = self.tmp / "eeeeeeee-1111-2222-3333-444444444444.jsonl"
+        uses = [{"type": "tool_use", "id": f"e{i}", "name": "Write", "input": {"file_path": f"/x/f{i:05d}.md"}}
+                for i in range(5100)]
+        res = [{"type": "tool_result", "tool_use_id": f"e{i}", "content": "ok"} for i in range(5100)]
+        lines = [{"type": "user", "message": {"role": "user", "content": "go"}},
+                 {"type": "assistant", "message": {"role": "assistant", "content": uses}},
+                 {"type": "user", "message": {"role": "user", "content": res}}]
+        f.write_text("\n".join(json.dumps(o) for o in lines) + "\n")
+        d = B.session_digest(f, "claude-code", self.tmp)
+        self.assertEqual(len(d["files"]), 5100)
+
+    def test_unformattable_start_is_invalid(self):
+        f = self.tmp / "ffffffff-1111-2222-3333-444444444444.jsonl"
+        f.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "go"}}) + "\n")
+        d = B.session_digest(f, "claude-code", self.tmp)
+        self.assertTrue(B._recall_valid(d))
+        for bad in (float("inf"), 1e30):
+            self.assertFalse(B._recall_valid({**d, "start": bad}))
