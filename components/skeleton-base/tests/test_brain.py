@@ -2942,7 +2942,11 @@ class EveryToolTests(ToolHome):
         t = (h / ".agents/skills/base-home/SKILL.md").read_text()
         self.assertTrue(t.startswith("---\nname: base-home\n"))
         self.assertIn(b, t)
-        self.assertFalse((h / ".claude/skills").exists() or (h / ".cursor/skills").exists())
+        self.assertFalse((h / ".cursor/skills").exists())
+        # 1.8.16: Claude Code reads only ~/.claude/skills: connect links the base's skills there too
+        for sk in ("base-ingest", "base-lint"):
+            self.assertEqual(os.readlink(h / f".claude/skills/{sk}"), str(self.base / "skills" / sk), sk)
+        self.assertTrue((h / ".claude/skills/base-home/SKILL.md").read_text().startswith("---\nname: base-home\n"))
         # states: watch.json after one pipeline run
         self.ok("watch", "--once", "--no-commit")
         tools = json.loads((self.base / ".brain/watch.json").read_text())["tools"]
@@ -7112,7 +7116,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.15")
+        self.assertEqual(B.RELEASE, "1.8.16")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -7142,7 +7146,13 @@ class Release177Tests(unittest.TestCase):
         self.assertTrue(B.products_page(self.base))
         page = (self.base / "wiki" / "products.md").read_text()
         self.assertIn(f"| skeleton-base | {B.RELEASE} | `{head[:7]}` |", page)
-        self.assertIn("| frugal-bridge | 6 | `aaaaaaa` |", page)
+        self.assertIn("| frugal-bridge | format 6 | `aaaaaaa` |", page)   # 1.8.16: "6" is a block format
+        self.w(".mothership.json", json.dumps({"mothership": "9.9.1", "components": {
+            "skeleton-base": {"commit": head, "version": B.RELEASE},
+            "frugal-bridge": {"commit": "unversioned-local-copy", "version": "6", "release": "2.65"}}}))
+        self.assertTrue(B.products_page(self.base))
+        page = (self.base / "wiki" / "products.md").read_text()
+        self.assertIn("| frugal-bridge | 2.65 | `unversioned-local-copy` |", page)
         self.assertIn("| the-mothership | 9.9.1 |", page)
         self.assertIn("`projects/skeleton-base`", page)
         self.assertIn("tools/brain.py", page)
@@ -8543,7 +8553,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.15")
+        self.assertEqual(B.RELEASE, "1.8.16")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8711,7 +8721,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.15")
+        self.assertEqual(B.RELEASE, "1.8.16")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):

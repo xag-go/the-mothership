@@ -224,7 +224,7 @@ import time
 import urllib.parse
 
 VERSION = "3"
-RELEASE = "1.8.15"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.16"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -5680,9 +5680,9 @@ TOOLS = {t["key"]: t for t in (
          mcp="`mcpServers` in `~/.claude.json` (user scope)", memory="`~/.claude/projects/*/memory/*.md`",
          hooks="its own: SessionEnd, PreCompact, PreToolUse recall-hook (+ PostToolUse with --kick)",
          keep_link=KEEP_CLAUDE_LINK,
-         skills_note="skills: reads only `~/.claude/skills`, not `~/.agents/skills` (not copied there: other "
-                     "tools read `~/.claude/skills` too and would load them twice); the base's AGENTS.md points to "
-                     "its `skills/`",
+         skills_home=".claude/skills",   # 1.8.16: $CLAUDE_CONFIG_DIR/skills gets links to the base's skills
+         skills_note="skills: reads only `~/.claude/skills` (`$CLAUDE_CONFIG_DIR/skills`), not `~/.agents/skills`: "
+                     "connect links each base skill there (1.8.16; before, Claude Code got none)",
          src="code.claude.com/docs/en/memory, /permissions, /mcp, /hooks"),
     dict(key=".codex", name="Codex (CLI, IDE and the ChatGPT desktop app, one Codex host)", bins=("codex",),
          marks=(".codex/auth.json", ".codex/config.toml"), rules=((".codex/AGENTS.override.md", "existing"), (".codex/AGENTS.md", "create")),
@@ -14066,7 +14066,9 @@ def clean_remote(url):
 
 def product_rows(base, home=None):
     """{product: {release, commit, installed, where}} from .kits.json (the kits installed here), the installer's
-    record (.mothership.json: its own version and the commit of each component) and the source repos in projects/."""
+    record (.mothership.json: its own version and the commit of each component) and the source repos in projects/.
+    1.8.16: a release is a kit's or component's `release`; `version` is a block-format number (Frugal-Bridge's "6"),
+    shown as "format N" only when no record names a release."""
     base = pathlib.Path(base).resolve()
     home = pathlib.Path(home or home_dir())
     rows = {}
@@ -14084,7 +14086,8 @@ def product_rows(base, home=None):
     for k, v in sorted(kits.items()) if isinstance(kits, dict) else []:
         if isinstance(v, dict):
             r = row(KIT_PRODUCT.get(k, k))
-            r["release"], r["installed"] = str(v.get("release") or v.get("version") or ""), str(v.get("installed") or "")
+            r["release"], r["installed"] = str(v.get("release") or ""), str(v.get("installed") or "")
+            r["format"] = str(v.get("version") or "")
     if "skeleton-base" in rows:
         rows["skeleton-base"]["where"].append("`tools/brain.py` in this base")
     m = load(".mothership.json")
@@ -14097,9 +14100,13 @@ def product_rows(base, home=None):
     for n, c in sorted(comps.items()) if isinstance(comps, dict) else []:
         if isinstance(c, dict):
             r = row(n)
-            r["release"] = r["release"] or str(c.get("version") or "")
+            r["release"] = r["release"] or str(c.get("release") or "")
+            r["format"] = r.get("format") or str(c.get("version") or "")
             r["commit"] = str(c.get("commit") or "")
     for n, r in rows.items():
+        fmt = r.pop("format", "")
+        if not r["release"] and fmt:
+            r["release"] = fmt if "." in fmt else f"format {fmt}"   # an old record: a dotted version is a release
         d = base / "projects" / n
         if d.is_dir() and is_own_repo(d):
             head = git_out("-C", str(d), "rev-parse", "HEAD") or ""
@@ -14122,7 +14129,7 @@ def products_page(base, home=None):
             "the source repos in `projects/`. Never edit it by hand.", "",
             "| product | installed release | installed commit | installed on | where it lives |", "|---|---|---|---|---|"]
     for n, r in sorted(rows.items()):
-        body.append(f"| {cell(n)} | {cell(r['release']) or '-'} | " + (f"`{cell(r['commit'][:7])}`" if r["commit"] else "-")
+        body.append(f"| {cell(n)} | {cell(r['release']) or '-'} | " + (f"`{cell(r['commit'][:7] if re.fullmatch('[0-9a-f]{7,64}', r['commit']) else r['commit'])}`" if r["commit"] else "-")
                     + f" | {cell(r['installed']) or '-'} | {cell('; '.join(r['where'])) or '-'} |")
     return gen_page(base, PRODUCTS_PAGE, "Products installed here", "brain.py products", "\n".join(body))
 

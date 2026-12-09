@@ -2,6 +2,18 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.16 - 2026-12-09
+
+- `connect` gives Claude Code the base's skills. Claude Code reads skills only from `~/.claude/skills`
+  (`$CLAUDE_CONFIG_DIR/skills`), and connect put none there (1.8.13 to 1.8.15), so a new Claude Code setup saw none
+  of the base's skills. Each `BASE/skills/<name>` is now linked there like in the other tools' skills folders;
+  `base-home` is generated there too. Disconnect removes only connect's links. A skill folder you made there yourself
+  is kept.
+- `products` (wiki/products.md) shows a product's release, not its block format. A kit or component `version` that is
+  a plain number (Frugal-Bridge's rules-block format "6") is shown as `format 6` when no record names a release; a
+  component's `release` (The Mothership 1.2.36 records it) wins. A commit that is not a hash (a local copy) is shown in
+  full instead of cut to 7 letters.
+
 ## v1.8.15 - 2026-12-09
 
 - `lint` runs the base's own checks. `.brain/layout.json` may hold `lint_checks`: a list of commands (no shell, run in

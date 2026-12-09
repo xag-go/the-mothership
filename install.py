@@ -33,7 +33,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.35"
+VERSION = "1.2.36"
 ROOT = Path(__file__).resolve().parent
 LOCK = "components.lock"
 STATE = ".mothership.json"
@@ -259,10 +259,28 @@ def verify_lock(root=ROOT):
     return probs
 
 
+def component_release(root, name, ent):
+    """1.2.36: the product release of a vendored component, read from its own files (Frugal-Bridge: RELEASE in
+    kit/setup.py; Skeleton Base: RELEASE in tools/brain.py); None when it has none. The lock's "version" stays what
+    it was (Frugal-Bridge: the rules-block format "6", not a release)."""
+    d = Path(root) / ent.get("path", f"components/{name}")
+    if name == SB:
+        return release_in(d / "tools" / "brain.py")
+    if (d / "kit" / "setup.py").is_file():
+        rel = frugal_kit_release(d)
+        return release_text(rel) if rel != (0,) else None
+    return None
+
+
 def lock_summary(root=ROOT):
     lock = load_json(Path(root) / LOCK) or {}
-    return {n: {k: e.get(k) for k in ("commit", "version", "manifest_sha256")}
-            for n, e in sorted((lock.get("components") or {}).items())}
+    out = {}
+    for n, e in sorted((lock.get("components") or {}).items()):
+        out[n] = {k: e.get(k) for k in ("commit", "version", "manifest_sha256")}
+        rel = component_release(root, n, e)
+        if rel:
+            out[n]["release"] = rel
+    return out
 
 
 # ------------------------------------------------------------------ snapshots (created folders, backups)
@@ -1844,7 +1862,7 @@ class Mothership:
         for n, e in new.items():
             o = (old.get(n) or {}).get("commit")
             ch = f" (was {o[:12]})" if o and o != e["commit"] else ""
-            self.say(f"{n} {e.get('version')} @ {str(e.get('commit'))[:12]}{ch}")
+            self.say(f"{n} {e.get('release') or e.get('version')} @ {str(e.get('commit'))[:12]}{ch}")
         keep = self.st.get("base_kept")
         if keep:
             self.say(f"note: the base keeps its newer Skeleton Base {keep['release']} (brain.py sha256 "

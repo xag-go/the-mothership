@@ -189,6 +189,19 @@ class InstallTests(Base):
                                      "frugal_project": "installed"})
         self.assertEqual(st["components"]["skeleton-base"]["commit"],
                          json.loads((REPO / "components.lock").read_text())["components"]["skeleton-base"]["commit"])
+        # 1.2.36: each component's product release is recorded (Frugal-Bridge's "version" is its block format)
+        setup = (REPO / "components/frugal-bridge/kit/setup.py").read_text()
+        self.assertEqual(st["components"]["frugal-bridge"]["release"],
+                         re.search(r'^RELEASE *= *"([^"]+)"', setup, re.M).group(1))
+        self.assertEqual(st["components"]["skeleton-base"]["release"],
+                         re.search(r'^RELEASE *= *"([^"]+)"', (REPO / "components/skeleton-base/tools/brain.py")
+                                   .read_text(), re.M).group(1))
+        import importlib.util                       # the installed brain.py reads that record for products
+        spec = importlib.util.spec_from_file_location("installed_brain", self.base / "tools/brain.py")
+        brain = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(brain)
+        self.assertEqual(brain.product_rows(self.base, self.home)["frugal-bridge"]["release"],
+                         st["components"]["frugal-bridge"]["release"])
         self.assertTrue((self.base / "maps/brain.html").is_file() and (self.base / "hot.md").is_file())
         self.assertFalse((self.home / ".local/share/the-mothership/journal.json").exists())
         self.assertIn("check: OK", self.ms("check"))

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.36 (2026-12-09)
+- Vendors Skeleton Base 1.8.16: `connect` links the base's skills into Claude Code's own skills folder
+  (`~/.claude/skills`), so a new Claude Code setup sees them (before, Claude Code got none); the products page shows
+  each product's release, not Frugal-Bridge's block format number.
+- The install record (`.mothership.json` components) now holds each component's `release`, read from its own files
+  (Frugal-Bridge 2.65 from kit/setup.py), so the base's products page shows Frugal-Bridge 2.65 instead of "6".
+
 ## v1.2.35 (2026-12-09)
 - Vendors Skeleton Base 1.8.15 (535d416): `lint` also runs the base's own checks listed in `.brain/layout.json`
   `lint_checks` (for example a copy registry check), and `connect` links the base's skills into each tool instead of
