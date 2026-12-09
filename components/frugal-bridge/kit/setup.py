@@ -38,13 +38,24 @@ ROOT = os.path.dirname(KIT)
 sys.path.insert(0, KIT)
 import hosts as HOSTS  # noqa: E402  (kit/hosts.py: the table of agent tools)
 VERSION = "6"          # rules-block marker (changes only when the block format changes)
-RELEASE = "2.46"       # the Frugal-Bridge release: what install --global and the base compare
+RELEASE = "2.65"       # the Frugal-Bridge release: what install --global and the base compare
 START, END = "<!-- frugal-bridge:start v{v} -->", "<!-- frugal-bridge:end -->"
 START_RE = re.compile(r"<!-- frugal-bridge:start v[^>]*-->")
 BASE_END = "<!-- base-folder:end -->"
 POINTER = "@AGENTS.md"
+READS_SHARED_TOO = ("codex",)   # tools that read ~/.agents/skills besides their own skills folder
 CODEX_LIMIT = 32 * 1024     # Codex default project_doc_max_bytes
 SOFT_LIMIT = 24 * 1024
+LINE_ADVICE = 200           # Anthropic: keep a CLAUDE.md under ~200 lines (longer = more tokens, rules followed less)
+
+
+def line_note(txt, name):
+    """A note (never a failure) when an always-loaded rules file is past the advised length; '' otherwise."""
+    n = len((txt or "").splitlines())
+    if n <= LINE_ADVICE:
+        return ""
+    return (f"  note: {name} has {n} lines, over the ~{LINE_ADVICE} advised; it loads in every session. "
+            f"Shorten only with a test (AGENTS.md section 8): quality first")
 HOOK_MARK = ".frugal-bridge/frugal_hook.py"   # old-style marker (path), still recognised for upgrades
 HOOK_TAG = "# frugal-bridge-hook"                # stable marker: independent of folder names (FRUGAL_HOME, project)
 HOOK_FILE = "frugal_hook.py"
@@ -144,6 +155,14 @@ def detect(project):
             found.append(name)
     proxy = [b for b in PROXY_TOOLS if shutil.which(b)]
     return found, proxy
+
+
+def hermes_cap(rules_file, cap):
+    """Hermes reads `context_file_max_chars` from its config.yaml next to SOUL.md; when the owner set it, that is
+    the real limit (newer Hermes also raises the 20000 floor from the model's window when it is not set)."""
+    txt = read(os.path.join(os.path.dirname(rules_file), "config.yaml")) or ""
+    m = re.search(r"^context_file_max_chars:\s*(\d+)\s*(?:#.*)?$", txt, re.M)
+    return (cap[0], int(m.group(1)), "context_file_max_chars in config.yaml") if m else cap
 
 
 class Setup:
@@ -279,8 +298,8 @@ class Setup:
         """Delete our files under dst (unchanged since we wrote them, or identical to the kit's copy) and folders left
         empty; keep anything the user changed or added. Returns the kept paths."""
         kept = []
-        if not os.path.isdir(dst):
-            return kept
+        if os.path.islink(dst) or not os.path.isdir(dst):
+            return kept      # a link to a shared copy is the owner's: never delete through it
         for root, dirs, files in os.walk(dst, topdown=False):
             for f in files:
                 p = os.path.join(root, f)
@@ -529,6 +548,8 @@ class Setup:
         if read(dst) != new:
             write(dst, new); os.chmod(dst, 0o755)
         for sk in sorted(os.listdir(os.path.join(KIT, "skills"))):
+            if os.path.islink(self.p(f".claude/skills/{sk}")):
+                continue     # the owner linked this skill to one shared copy: never write through the link
             s_src = os.path.join(KIT, "skills", sk, "SKILL.md"); rel = f".claude/skills/{sk}/SKILL.md"
             body = open(s_src).read()
             if read(self.p(rel)) != body:
@@ -699,6 +720,8 @@ class Setup:
             out.append(f"AGENTS.md size {b} bytes: close to the 32 KiB Codex limit")
         else:
             out.append(f"AGENTS.md size {b} bytes (limit {CODEX_LIMIT})")
+        if line_note(t, "AGENTS.md"):
+            out.append(line_note(t, "AGENTS.md").strip())
         if "<!-- base-folder:start" in t and t.find("<!-- base-folder:start") > (START_RE.search(t).start() if n else 1e9):
             out.append("order: frugal block is before the base block (should be after)"); ok = False
         for rel in ("CLAUDE.md", "GEMINI.md"):
@@ -1154,6 +1177,7 @@ class GlobalSetup(Setup):
         for ik, t, home in insts:
             with HOSTS.home_override(t, home):
                 fs, changes, rows, note = HOSTS.tier_files(t, table)
+                changes = list(changes) + HOSTS.host_changes(t)
                 for f, text in fs.items():
                     self.own_file(t, f, text)
                 for c in changes:
@@ -1215,6 +1239,7 @@ class GlobalSetup(Setup):
             if ik in tools or ik in (r.get("copied") or {}):
                 with HOSTS.home_override(t, home):
                     self.copy_skills_for(t, r)
+        self.drop_own_copies(r, insts)
         self.drop_shared_skills(r, insts)
         self.drop_absent_rules(r, tools, insts)
         r["version"] = VERSION
@@ -1296,13 +1321,61 @@ class GlobalSetup(Setup):
             dirs = _yaml_key(ext, "skills", "external_dirs") or []
             if any(os.path.expanduser(x).rstrip("/") == os.path.expanduser(HOSTS.SHARED_SKILLS) for x in dirs):
                 s = "shared"
-        return os.path.expanduser(HOSTS.SHARED_SKILLS) if s == "shared" else HOSTS.expand(t, s)
+        shared = os.path.expanduser(HOSTS.SHARED_SKILLS)
+        if t in READS_SHARED_TOO and self.shared_serves_kit():
+            return shared      # the tool reads ~/.agents/skills too: a second copy in its own folder = each skill twice
+        return shared if s == "shared" else HOSTS.expand(t, s)
+
+    @staticmethod
+    def shared_serves_kit():
+        """True when ~/.agents/skills already holds every kit skill (a copy or a link, e.g. a base's skills/)."""
+        shared = os.path.expanduser(HOSTS.SHARED_SKILLS)
+        return all(os.path.isfile(os.path.join(shared, sk, "SKILL.md")) for sk in os.listdir(os.path.join(KIT, "skills")))
+
+    def drop_own_copies(self, r, insts):
+        """A tool that reads ~/.agents/skills too and is served there loses Frugal's earlier copies in its own folder.
+        Only files Frugal recorded (unchanged since written, or the kit's own text) go, each backed up first."""
+        shared = os.path.expanduser(HOSTS.SHARED_SKILLS)
+        written = {**(r.get("written") or {}), **(getattr(self, "written", None) or {})}
+        for ik, t, home in insts:
+            if t not in READS_SHARED_TOO:
+                continue
+            with HOSTS.home_override(t, home):
+                if self.skills_dir_for(t) != shared:
+                    continue
+                own = HOSTS.expand(t, HOSTS.H[t]["skills"])
+            for sk in sorted(os.listdir(os.path.join(KIT, "skills"))):
+                d = os.path.join(own, sk)
+                f = os.path.join(d, "SKILL.md")
+                if os.path.islink(d) or os.path.islink(f) or not os.path.isfile(f):
+                    continue
+                key = os.path.abspath(f)
+                if key not in written:
+                    self.log.append(f"kept {f}: not written by Frugal-Bridge")
+                    continue
+                cur = open(f, "rb").read()
+                if sha(cur) != written[key] and cur != open(os.path.join(KIT, "skills", sk, "SKILL.md"), "rb").read():
+                    self.log.append(f"kept {f}: you changed it")
+                    continue
+                self.backup(f); os.remove(f); written.pop(key, None)
+                (r.get("written") or {}).pop(key, None)
+                if getattr(self, "written", None):
+                    self.written.pop(key, None)
+                self.log.append(f"removed {f} ({t} reads the same skill from {shared})")
+                if not os.listdir(d):
+                    os.rmdir(d)
+            sd = r.get("skills_dirs") or []
+            if own in sd and not any(os.path.isfile(os.path.join(own, sk, "SKILL.md"))
+                                     for sk in os.listdir(os.path.join(KIT, "skills"))):
+                sd.remove(own)
 
     def copy_skills_for(self, t, r):
         """Skills once per tool: into the tool's own folder, or the shared ~/.agents/skills for a tool that reads only that."""
         d = self.skills_dir_for(t)
         if not d:
             return
+        if t in READS_SHARED_TOO and d == os.path.expanduser(HOSTS.SHARED_SKILLS):
+            return      # already served there (maybe by another kit's copies or links): never write over them
         sd = r.setdefault("skills_dirs", [])
         if d not in sd:
             sd.append(d)
@@ -1328,6 +1401,9 @@ class GlobalSetup(Setup):
             f = os.path.join(shared, sk, "SKILL.md")
             if not os.path.isfile(f):
                 continue
+            if os.path.islink(os.path.join(shared, sk)) or os.path.islink(f):
+                self.log.append(f"kept {f}: a link to another folder's skill, not our copy")
+                continue
             cur = open(f, "rb").read()
             kit = open(os.path.join(KIT, "skills", sk, "SKILL.md"), "rb").read()
             if cur != kit and sha(cur) != written.get(os.path.abspath(f)):
@@ -1350,6 +1426,8 @@ class GlobalSetup(Setup):
 
     def copy_skills(self, dst_root):
         for sk in sorted(os.listdir(os.path.join(KIT, "skills"))):
+            if os.path.islink(os.path.join(dst_root, sk)):
+                continue     # linked to one shared copy by the owner: never write through the link
             body = open(os.path.join(KIT, "skills", sk, "SKILL.md")).read()
             f = os.path.join(dst_root, sk, "SKILL.md")
             if hasattr(self, "r"):
@@ -1532,7 +1610,12 @@ class GlobalSetup(Setup):
                 out.append(f"{t}: same file as {info['same_as']} ({info['file']}) block={n}"); ok &= n == 1
                 continue
             out.append(f"{t}: {info['file']} block={n} size={b}"); ok &= n == 1
+            note = line_note(txt, os.path.basename(info["file"]))
+            if note:
+                out.append(note)
             cap = (HOSTS.H.get(info.get("tool", t)) or {}).get("cap")
+            if cap and info.get("tool", t) == "hermes":
+                cap = hermes_cap(info["file"], cap)
             if cap:
                 size = b if cap[0] == "bytes" else len(txt)
                 if size > cap[1]:

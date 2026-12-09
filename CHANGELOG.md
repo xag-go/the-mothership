@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.33 (2026-12-09)
+- Vendors Skeleton Base 1.8.13 (178b80b): recall also reads Claude Code subagent and Hermes sessions; a
+  `recall-hook` tells Claude, before an edit, which other sessions changed that file (facts only); the MCP text names
+  `recall`; `connect` keeps the same skill folders from any environment; doctor and the watcher warn when Codex
+  sees a skill twice.
+- Vendors Frugal-Bridge 2.65: Codex gets each Frugal skill once (no copy in its own skills folder when
+  ~/.agents/skills is a skill root), so a fresh install has no duplicate-skill warning.
+
 ## v1.2.32 (2026-12-09)
 - Vendors Skeleton Base 1.8.12 (07cd1f3): new `recall` command and MCP tool: what past Claude Code and Codex
   sessions asked, changed and ended with, from their own transcripts, 0 tokens; `--id`, `--file` (who changed a file).

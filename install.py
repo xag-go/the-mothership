@@ -33,7 +33,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.32"
+VERSION = "1.2.33"
 ROOT = Path(__file__).resolve().parent
 LOCK = "components.lock"
 STATE = ".mothership.json"

@@ -19,6 +19,8 @@ secrets/
 .brain/tidy.json
 .brain/tidy.log
 .brain/recall.json
+.brain/recall-hook.json
+.brain/recall-hook.lock
 .brain/.*.tmp*
 .base-folder/
 __pycache__/

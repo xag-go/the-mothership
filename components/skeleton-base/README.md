@@ -22,8 +22,10 @@ python3 tools/brain.py sessions    write wiki/sessions.md
 python3 tools/brain.py products    write wiki/products.md (which release of each product is installed)
 python3 tools/brain.py server      write wiki/server.md (what runs here)
 python3 tools/brain.py plans       write wiki/plans.md (open plans; --close PATH finishes one)
-python3 tools/brain.py recall "x"  past sessions: what was asked, changed, ended (0 tokens; --id, --file)
+python3 tools/brain.py recall "x"  past sessions: what was asked, changed, ended (0 tokens; --id, --file, --no-sub)
 ```
 
 The `recall` command reads the AI tools' own transcripts (read-only). Nothing from them goes into a wiki page;
 only a derived cache lives in `.brain/recall.json`.
+Since 1.8.13 it also reads Claude Code subagent sessions and Hermes sessions (state.db, read-only), and a
+Claude Code PreToolUse hook (`recall-hook`) shows other sessions' changes to a file before an edit.

@@ -136,3 +136,15 @@ def test_start_hint_uses_kits_slots(tmp_path, monkeypatch):
     r = m.on_pre_llm_call(session_id="s", is_first_turn=True, model="m")["context"]
     assert "hot.md" in r and "wiki/me/README.md" in r and "USER.md" not in r
     assert r.index("hot.md") < r.index("README.md")  # now first, then user
+
+
+def test_user_messages_saved_and_named_once(tmp_path, monkeypatch):
+    m = load(tmp_path, monkeypatch)
+    r = m.on_pre_llm_call(session_id="u1", user_message="Never touch config.yaml.", model="claude-opus-5-5")
+    f = tmp_path / "frugal-bridge" / "user-messages" / "hermes-u1.md"
+    assert str(f) in r["context"] and "handoff" in r["context"]
+    assert m.on_pre_llm_call(session_id="u1", user_message="START " + "x" * 9000 + " END", model="claude-opus-5-5") is None
+    body = f.read_text()
+    assert "Never touch config.yaml." in body and "characters cut" in body and "END" in body and len(body) < 2500
+    assert m.on_pre_llm_call(session_id="u2", user_message="", model="claude-opus-5-5") is None
+    assert not (tmp_path / "frugal-bridge" / "user-messages" / "hermes-u2.md").exists()

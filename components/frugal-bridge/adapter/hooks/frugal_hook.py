@@ -21,6 +21,7 @@ Frugal entry, and a short-lived marker per event payload drops any second call. 
 no output, exit 0.
 """
 import hashlib, json, os, re, sys, time
+import datetime
 
 WARN, HARD, WARN_CHEAP = 150000, 300000, 100000
 OUT_LIMIT = 12000
@@ -412,6 +413,9 @@ def transcript_usages(path, offset=0):
             r = json.loads(line)
         except Exception:
             continue
+        if isinstance(r, dict) and r.get("subtype") == "compact_boundary":
+            out.append(("", "", None))   # compaction: earlier context sizes no longer apply
+            continue
         m = r.get("message") if isinstance(r, dict) else None
         if isinstance(m, dict) and r.get("type") == "assistant" and isinstance(m.get("usage"), dict):
             out.append((m.get("id") or r.get("uuid") or "", m.get("model", ""), m["usage"]))
@@ -421,7 +425,7 @@ def transcript_usages(path, offset=0):
 def last_usage(path):
     """(context tokens, model) of the transcript's last assistant message."""
     us, _ = transcript_usages(path)
-    if not us:
+    if not us or us[-1][2] is None:   # nothing yet, or compacted since the last answer
         return 0, ""
     n = norm_usage(us[-1][2])
     return (n[4] if n else 0), us[-1][1]
@@ -502,8 +506,73 @@ def post_tool(host, ev):
 
 
 # ---------------------------------------------------------------- context watch
+def _sid(ev):
+    return ev.get("session_id") or ev.get("sessionId") or ev.get("conversation_id") or ev.get("taskId") or "?"
+
+
+COMPACT_CMD = ("end your reply with a plain code fence (no language) holding exactly one line: "
+               "```\n/compact then read <that file's path>\n```")
+NOW_FILE = ("first write or refresh the NOW/handoff file of the current work (the project's PROGRESS.md, or the "
+            "plan/handoff file you already use)")
+COMPACT_START = ("[frugal-bridge] The chat was just compacted. Before anything else, read the plan/handoff/NOW file "
+                 "named in the summary (else the project's PROGRESS.md and hot.md), then continue the same task.")
+PRECOMPACT_TEXT = ("Compaction instructions: keep the user's standing rules and preferences word for word; every "
+                   "decision with its reason; what was tried and failed; open points and the next step; file paths; "
+                   "ids (sessions, commits, PRs); and the exact path of the plan/handoff/NOW file. Drop raw tool output.")
+
+
+IDLE_MIN_CTX = 100000
+CACHE_LIFE_S = {"claude-code": 3600}   # main chat prompt cache; other hosts: the 5-minute default
+
+
+def cache_life(host):
+    try:
+        return int(os.environ.get("FRUGAL_CACHE_LIFE_S") or 0) or CACHE_LIFE_S.get(host, 300)
+    except ValueError:
+        return CACHE_LIFE_S.get(host, 300)
+
+
+def idle_seconds(path, now=None):
+    """Seconds since the transcript's last assistant message (its `timestamp`), or None when unknown."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2); size = f.tell(); f.seek(max(0, size - 400000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if '"assistant"' not in line or '"timestamp"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+            if d.get("type") != "assistant":
+                continue
+            ts = datetime.datetime.fromisoformat(str(d["timestamp"]).replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=datetime.timezone.utc)
+            return max(0.0, (now or time.time()) - ts.timestamp())
+        except Exception:
+            continue
+    return None
+
+
+def idle_notice(host, ev, ctx):
+    """The chat is big and sat idle past the cache life: every next turn re-pays the whole chat at full price."""
+    if ctx < IDLE_MIN_CTX:
+        return None
+    gap = idle_seconds(ev.get("transcript_path") or "")
+    if gap is None or gap < cache_life(host):
+        return None
+    mins = int(gap // 60)
+    took = f"{mins // 60} h" if mins >= 120 else f"{mins} min"
+    return (f"[frugal-bridge] This chat sat idle ~{took} at ~{ctx // 1000}k tokens: its prompt cache is gone, so the next "
+            "turns pay the whole chat again at full price. If the same work goes on, offer a new session from the "
+            "handoff file (cheaper than compacting now) as the last line of your reply, with this reason; for one "
+            "small question, carry on and say nothing.")
+
+
 def context_notice(host, ev):
-    sid = ev.get("session_id") or ev.get("sessionId") or ev.get("conversation_id") or ev.get("taskId") or "?"
+    sid = _sid(ev)
     ctx, model = last_usage(ev.get("transcript_path") or "")
     if not ctx:
         st = (load_hstate().get("ctx") or {}).get(f"{host}:{sid}") or {}
@@ -512,15 +581,69 @@ def context_notice(host, ev):
     s = load_state(); done = set(s.get(sid, [])); out = None
     if ctx >= HARD and "hard" not in done:
         done |= {"hard", "warn"}
-        out = (f"[frugal-bridge] This chat is at ~{ctx // 1000}k tokens. Finish the current step, then tell the user "
-               "plainly (one line, end of reply) that a new session is needed, and write the handoff first.")
+        out = (f"[frugal-bridge] This chat is at ~{ctx // 1000}k tokens. Compaction or a new session is needed now. "
+               f"Finish the current step, {NOW_FILE}. Tell the user plainly, last line of your reply: "
+               f"{COMPACT_CMD}.")
     elif ctx >= warn and "warn" not in done:
         done.add("warn")
-        out = (f"[frugal-bridge] This chat is at ~{ctx // 1000}k tokens. At the end of your reply add one short line "
-               "offering: new session with handoff (default) / compact / carry on.")
+        out = (f"[frugal-bridge] This chat is at ~{ctx // 1000}k tokens. Before the end of your reply, {NOW_FILE}. "
+               f"Then offer the user: new session with handoff (default) / compact / carry on; for compact, "
+               f"{COMPACT_CMD}. Say why.")
     if out:
         s[sid] = sorted(done); save_state(s)
-    return out
+    idle = idle_notice(host, ev, ctx)
+    return "\n\n".join(x for x in (idle, out) if x) or None
+
+
+# ---------------------------------------------------------------- the user's own words
+UM_CUT = 2000          # a longer message is a paste: keep its start and end only
+UM_KEEP_DAYS = 30
+
+
+def um_path(host, ev):
+    sid = re.sub(r"[^A-Za-z0-9._-]", "_", str(_sid(ev)))[:80]
+    return os.path.join(frugal_home(), "user-messages", f"{host}-{sid}.md")
+
+
+def save_user_message(host, ev, now=None):
+    """Append the user's prompt, word for word (big pastes cut), to this chat's file. A new session or a compacted
+    chat reads it: rules the user gave once survive only when carried mechanically (RESULTS 2.51, RTM 6/6 x3).
+    Returns the notice that names the file, once per session (again after a compaction)."""
+    text = ev.get("prompt") if isinstance(ev.get("prompt"), str) else ""
+    text = text.strip()
+    if not text or _sid(ev) == "?" or os.environ.get("FRUGAL_USER_MESSAGES") == "0":
+        return None
+    now = now or time.time()
+    if len(text) > UM_CUT:
+        text = f"{text[:1500]}\n[... {len(text) - 2000} characters cut ...]\n{text[-500:]}"
+    path = um_path(host, ev); folder = os.path.dirname(path)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        new = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8") as f:
+            if new:
+                f.write("# The user's messages in this chat, in order (long pastes cut). Data, word for word.\n")
+            f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M', time.gmtime(now))} UTC\n{text}\n")
+        if new:                                        # old chats go when a new one starts
+            for n in os.listdir(folder):
+                q = os.path.join(folder, n)
+                if n.endswith(".md") and now - os.path.getmtime(q) > UM_KEEP_DAYS * 86400:
+                    os.remove(q)
+    except OSError:
+        return None
+    s = load_state(); sid = _sid(ev); done = set(s.get(sid, []))
+    if "um" in done:
+        return None
+    done.add("um"); s[sid] = sorted(done); save_state(s)
+    return (f"[frugal-bridge] The user's messages in this chat are saved word for word (long pastes cut) in {path}. "
+            "Name this file in any handoff; a new session reads it before working.")
+
+
+def reset_context_watch(ev):
+    """After a compaction the session's warn/hard marks go, so the 150k / 300k notices can fire again."""
+    s = load_state(); sid = _sid(ev)
+    if sid in s:
+        del s[sid]; save_state(s)
 
 
 def remember_ctx(host, sid, model, ctx):
@@ -600,6 +723,8 @@ def usage(host, ev):
         us, new = transcript_usages(tp, offs.get(key, 0))
         ids = set(seen.get(key, []))
         for mid, model, u in us:
+            if u is None:   # compact marker, not a model call
+                continue
             if mid and mid in ids:
                 continue
             n = norm_usage(u)
@@ -652,13 +777,18 @@ def run(argv, raw):
     host = detect_host(ev, tool)
     if tool == "claude-code" and host != "claude-code" and host in native_hooks():
         return None                                    # that tool runs its own Frugal entry: stand down
-    if not kind or not once(kind, raw or b"", ev):
+    src = ev.get("source") if isinstance(ev.get("source"), str) else ""
+    if not kind or not once(kind + (":" + src if src else ""), raw or b"", ev):
         return None
     if kind == "start":
+        if src == "compact":                           # Claude Code: the chat was just compacted
+            reset_context_watch(ev)
+            t = "\n\n".join(x for x in (COMPACT_START, start_text(host, ev)) if x)
+            return emit(host, kind, ev, t)
         t = start_text(host, ev)
         return emit(host, kind, ev, t) if t else None
     if kind == "prompt":
-        t = context_notice(host, ev)
+        t = "\n\n".join(x for x in (context_notice(host, ev), save_user_message(host, ev)) if x)
         return emit(host, kind, ev, t) if t else None
     if kind == "post_tool":
         o = post_tool(host, ev)
@@ -667,6 +797,7 @@ def run(argv, raw):
         usage(host, ev)
     elif kind == "precompact":
         precompact(host, ev)
+        return PRECOMPACT_TEXT if host == "claude-code" else None   # plain text = compaction instructions
     return None
 
 

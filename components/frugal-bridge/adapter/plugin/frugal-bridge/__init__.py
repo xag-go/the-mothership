@@ -369,6 +369,44 @@ def notice_for(session_id, model, c=None):
     return None
 
 
+UM_CUT = 2000          # a longer message is a paste: keep its start and end only
+UM_KEEP_DAYS = 30
+_UM_NAMED = set()
+
+
+def save_user_message(session_id, text, now=None):
+    """Append the user's message, word for word (big pastes cut), to this chat's file; a new session reads it
+    (rules the user gave once survive only when carried mechanically: RESULTS 2.51). Returns the notice naming
+    the file, once per session."""
+    text = text.strip() if isinstance(text, str) else ""
+    if not text or not session_id or os.environ.get("FRUGAL_USER_MESSAGES") == "0":
+        return None
+    now = now or time.time()
+    if len(text) > UM_CUT:
+        text = f"{text[:1500]}\n[... {len(text) - 2000} characters cut ...]\n{text[-500:]}"
+    folder = os.path.join(_dir(), "user-messages")
+    path = os.path.join(folder, "hermes-" + re.sub(r"[^A-Za-z0-9._-]", "_", str(session_id))[:80] + ".md")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        new = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8") as f:
+            if new:
+                f.write("# The user's messages in this chat, in order (long pastes cut). Data, word for word.\n")
+            f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M', time.gmtime(now))} UTC\n{text}\n")
+        if new:
+            for n in os.listdir(folder):
+                q = os.path.join(folder, n)
+                if n.endswith(".md") and now - os.path.getmtime(q) > UM_KEEP_DAYS * 86400:
+                    os.remove(q)
+    except OSError:
+        return None
+    if session_id in _UM_NAMED:
+        return None
+    _UM_NAMED.add(session_id)
+    return (f"[frugal-bridge] The user's messages in this chat are saved word for word (long pastes cut) in {path}. "
+            "Name this file in any handoff; a new session reads it before working.")
+
+
 def on_pre_llm_call(session_id="", user_message="", is_first_turn=False, model="", **kw):
     c = cfg()
     parts = []
@@ -383,6 +421,10 @@ def on_pre_llm_call(session_id="", user_message="", is_first_turn=False, model="
         n = notice_for(session_id, model, c)
     if n:
         parts.append(n)
+    with _LOCK:
+        u = save_user_message(session_id, user_message)
+    if u:
+        parts.append(u)
     return {"context": "\n".join(parts)} if parts else None
 
 

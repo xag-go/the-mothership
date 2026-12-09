@@ -2,6 +2,32 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.13 - 2026-12-09
+
+- `recall` reads Claude Code subagent sessions too (their transcripts under a session's `subagents/` folder). They are
+  labelled `claude-code-sub`, show their parent session, and their first message is shown as the brief. `--no-sub`
+  hides them.
+- `recall` reads Hermes sessions from its `state.db` (read-only): the asked text, the files written by its
+  `write_file` and `patch` calls that succeeded (the paths the result reports; a patch body's file headers too),
+  the PRs and the last message. A renamed Hermes session shows its new title. A Hermes
+  profile home (HERMES_HOME pointing at a profile) still finds the main db and every profile's db, each once. Hermes ids look like `hermes:<profile>:<session>`.
+- New hook `brain.py recall-hook`: before Claude Code edits a file, it adds one line with the date, tool, short id and
+  file count of other sessions that changed that file, plus a `details:` line for `recall --id`. It never shows past
+  session text (titles, summaries), reads the recall cache only, shows each session and file once, never blocks and
+  never fails. `connect` installs it on the PreToolUse event (Edit, Write, MultiEdit,
+  NotebookEdit); disconnect removes it.
+- The daily sessions page refresh also refreshes the recall cache.
+- The MCP behaviour text names `recall` in its Tools line and has one rule line for past sessions.
+- The recall cache format is now version 3, so an old cache is rebuilt once.
+- `connect` gives the same skill folders from any environment: a tool found only in its own pre-set folder in the base
+  (e.g. Gemini through GEMINI_CLI_HOME) stays pre-set (before, Codex skills moved between ~/.agents/skills and
+  $CODEX_HOME/skills on every run).
+- `connect` and the watcher fill in engines variables from engines.json that their own environment lacks (except a
+  pre-set tool now at its usual home place), so a watcher started before an env change decides like a new shell.
+- `doctor` and the watcher warn (report only, never delete) when Codex's own skills folder ($CODEX_HOME/skills or
+  engines/codex/skills) holds anything besides `.system` while `~/.agents/skills` holds skills, or when one skill name
+  is in both places (Codex reads both and would list it twice). The watch output key is `codex-skills`.
+
 ## v1.8.12 - 2026-12-09
 
 - New `recall` command: what past sessions (Claude Code, Codex) asked, changed and ended with, read from their own

@@ -774,12 +774,40 @@ def lines_remove(text):
     return "".join(l + "\n" for l in (text or "").splitlines() if not l.rstrip().endswith(LINE_TAG))
 
 
+KEEP_LIST = ("keep the user's standing rules and preferences word for word; every decision with its reason; what was "
+             "tried and failed; open points and the next step; file paths; ids (sessions, commits, PRs); and the exact "
+             "path of the plan/handoff/NOW file. Drop raw tool output.")
+# Codex 0.172's PreCompact hook has no field for compaction instructions: top-level compact_prompt replaces Codex's
+# default summary prompt. Same keep-list sentence as the hook's PRECOMPACT_TEXT (the hook is a standalone script).
+CODEX_COMPACT_PROMPT = ("You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM "
+                        "that will resume the task.\n\nInclude:\n- Current progress and key decisions made\n- Important "
+                        "context, constraints, or user preferences\n- What remains to be done (clear next steps)\n- Any "
+                        "critical data, examples, or references needed to continue\nBe concise, structured, and focused "
+                        "on helping the next LLM seamlessly continue the work.\n\nAlso (frugal-bridge): " + KEEP_LIST)
+
+
+def host_changes(t):
+    """Config changes a host needs beyond its helper tiers: [("toml", (table, key), value)] for Codex config.toml."""
+    return [("toml", ("", "compact_prompt"), CODEX_COMPACT_PROMPT)] if t == "codex" else []
+
+
 def toml_apply(text, sets):
     """sets = [(table, key, value)]: add `key = "value"  # frugal-bridge` under [table] (header added, tagged, when
-    missing). A key the user already set is left alone (note)."""
+    missing). table "" = top level: the line goes before the first [table] header (end of file when there is none).
+    A key the user already set is left alone (note)."""
     lines, notes = (text or "").splitlines(), []
     for table, key, val in sets:
         line = f"{key} = {json.dumps(val)}  {LINE_TAG}"
+        if table == "":
+            end = next((i for i, l in enumerate(lines) if l.strip().startswith("[")), len(lines))
+            cur = [j for j in range(0, end) if re.match(rf"^\s*{re.escape(key)}\s*=", lines[j])]
+            if cur and not lines[cur[0]].rstrip().endswith(LINE_TAG):
+                notes.append(f"{key} (top level) already set by you: left as is"); continue
+            if cur:
+                lines[cur[0]] = line
+            else:
+                lines.insert(end, line)
+            continue
         hdr = next((i for i, l in enumerate(lines) if re.match(rf"^\[{re.escape(table)}\]\s*(#.*)?$", l.strip())), None)
         if hdr is None:
             if lines and lines[-1].strip():

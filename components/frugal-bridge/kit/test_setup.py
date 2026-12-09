@@ -150,6 +150,21 @@ def test_size_check_flags_codex_limit(tmp_path):
     assert rep.startswith("PROBLEMS") and "32768" in rep
 
 
+def test_long_rules_file_is_a_note_not_a_problem(tmp_path):
+    rep, _ = inst(tmp_path)
+    assert rep.startswith("OK") and "advised" not in rep
+    a = (tmp_path / "AGENTS.md").read_text() + "\n".join(f"- rule {i}" for i in range(250)) + "\n"
+    (tmp_path / "AGENTS.md").write_text(a)
+    rep = S.Setup(str(tmp_path)).check()
+    assert rep.startswith("OK"), rep
+    assert "over the ~200 advised" in rep and "AGENTS.md section 8" in rep
+
+
+def test_line_note_threshold():
+    assert S.line_note("x\n" * 200, "CLAUDE.md") == ""
+    assert "201 lines" in S.line_note("x\n" * 201, "CLAUDE.md")
+
+
 def test_hermes_copy(tmp_path):
     home = tmp_path / "hh"; proj = tmp_path / "p"
     inst(proj, hosts=("hermes",), hermes_home=str(home))
@@ -808,3 +823,54 @@ def test_release_matches_newest_results():
     results = open(path).read()
     newest = max(_re.findall(r"^### 2\.(\d+) ", results, _re.M), key=int)
     assert S.RELEASE == f"2.{newest}"
+
+
+def test_linked_skill_is_never_written_or_removed(tmp_path, monkeypatch):
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".claude").mkdir(); (home / ".codex").mkdir()
+    shared = tmp_path / "shared" / "frugal-handoff"
+    shared.mkdir(parents=True)
+    (shared / "SKILL.md").write_text("shared copy, not the kit's\n")
+    for tool in (".claude", ".codex"):
+        (home / tool / "skills").mkdir()
+        os.symlink(str(shared), str(home / tool / "skills" / "frugal-handoff"))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (shared / "SKILL.md").read_text() == "shared copy, not the kit's\n"      # not written through
+    assert os.path.islink(home / ".claude" / "skills" / "frugal-handoff")
+    assert (home / ".claude" / "skills" / "frugal-delegate" / "SKILL.md").exists()   # unlinked ones still installed
+    assert S.main(["setup.py", "uninstall", "--global"]) == 0
+    assert (shared / "SKILL.md").exists()                                              # not deleted through the link
+    assert os.path.islink(home / ".claude" / "skills" / "frugal-handoff")
+
+
+def test_codex_skills_once_when_agents_skills_serves_them(tmp_path, monkeypatch):
+    """Codex reads ~/.agents/skills and $CODEX_HOME/skills: when the shared folder holds every kit skill (here links
+    to a base's skills/), install copies nothing into ~/.codex/skills and removes Frugal's own earlier copies there
+    (recorded, unchanged), keeps an edited one, and never writes into the shared folder."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".codex").mkdir()
+    skills = sorted(os.listdir(os.path.join(S.KIT, "skills")))
+    assert S.main(["setup.py", "install", "--global"]) == 0               # no shared folder yet: old behaviour
+    own = home / ".codex" / "skills"
+    assert all((own / sk / "SKILL.md").is_file() for sk in skills)
+    edited = own / skills[0] / "SKILL.md"
+    edited.write_text("my own edit\n")
+    base = tmp_path / "base-skills"
+    shared = home / ".agents" / "skills"
+    shared.mkdir(parents=True)
+    for sk in skills:                                                      # a base serves them in ~/.agents/skills
+        (base / sk).mkdir(parents=True)
+        (base / sk / "SKILL.md").write_text(f"base copy of {sk}\n")
+        os.symlink(str(base / sk), str(shared / sk))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert sorted(p.name for p in own.iterdir()) == [skills[0]]            # only the edited copy is left
+    assert edited.read_text() == "my own edit\n"
+    assert all((base / sk / "SKILL.md").read_text() == f"base copy of {sk}\n" for sk in skills)   # not written through
+    g = json.loads((home / ".frugal-bridge" / "global.json").read_text())
+    assert [k for k in g.get("written", {}) if str(own) in k] == [str(edited)]   # removed copies forgotten
+    snap = {p: p.read_bytes() for p in home.rglob("*") if p.is_file() and "backup" not in str(p)}
+    assert S.main(["setup.py", "install", "--global"]) == 0                # idempotent
+    assert snap == {p: p.read_bytes() for p in home.rglob("*") if p.is_file() and "backup" not in str(p)}
+    assert S.main(["setup.py", "uninstall", "--global"]) == 0
+    assert all(os.path.islink(shared / sk) for sk in skills)               # the base's links stay
+    assert edited.read_text() == "my own edit\n"

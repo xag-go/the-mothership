@@ -13,5 +13,7 @@ Price steps (hand off before): Claude Haiku 5.5 at 100k tokens; GPT-6 Astra at 2
 
 Cache:
 - Anthropic: 5 min default; 1 h only for chats with pauses of 5–60 min.
+- Claude Code sets its own cache, not the setup: main chat 1 h, subagents 5 min (seen in 212 session logs,
+  2026-11-23). So "the cache life" (AGENTS.md section 3) = 1 h for a Claude Code main chat.
 - OpenAI: default (30 min); 12 h only for stable material reused across long gaps.
 - Google: implicit; put large stable content first.

@@ -17,11 +17,17 @@ decisions, map, sources) — a base folder may own them.
    <one line>
    ## Handoff
    - Done so far: <paths>
+   - Files changed: <path: what changed>
+   - Tried and failed: <approach: why it failed> (mark each as FAILED; never drop one)
    - Not in other files: <reasons the user gave, open threads>
    - Sources: sources/...
+   - User's words: <path of the user-messages file the hook named, if any>
    - Next step: <exactly one>
    - Open questions: <for the user>
    ```
 5. Tell the user in one line: "Saved. Start a new session; it will read USER.md + PROGRESS.md."
+6. The new session: read the handoff and the user-messages file it names (the user's standing rules are there,
+   word for word; they still apply; the tasks in it are already done, do not redo them), check the listed files as they are now (not as the handoff says), skip every
+   FAILED approach unless new facts change why it failed, then do the next step.
 
 Do not copy the chat. Do not repeat what is already in DECISIONS/USER/PROJECT.

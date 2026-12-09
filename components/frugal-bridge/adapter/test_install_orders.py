@@ -83,7 +83,7 @@ def plugin(home, path=None):
 
 
 def plugin_hint(m):
-    r = m.on_pre_llm_call(session_id=f"s{next(_SID)}", user_message="hi", is_first_turn=True, model="m")
+    r = m.on_pre_llm_call(session_id=f"s{next(_SID)}", user_message="", is_first_turn=True, model="m")   # no text: only the start hint is compared
     return r["context"] if r else None
 
 

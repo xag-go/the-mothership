@@ -5,7 +5,10 @@ import shutil
 import pytest
 
 ISOLATE_UNSET = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME", "HERMES_AGENT", "FRUGAL_BASE", "FRUGAL_BRIDGE_KIT",
-                 "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "GEMINI_CLI", "BRAIN_ROOT")
+                 "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "GEMINI_CLI", "BRAIN_ROOT",
+                 # every tool home the kit reads (kit/hosts.py root=): a real one on this machine must not leak in
+                 "CONTINUE_GLOBAL_DIR", "COPILOT_HOME", "CURSOR_CONFIG_DIR", "GEMINI_CLI_HOME", "GROK_HOME",
+                 "JUNIE_HOME", "OPENCLAW_STATE_DIR", "QWEN_HOME", "XDG_CONFIG_HOME")
 
 
 @pytest.fixture(autouse=True)

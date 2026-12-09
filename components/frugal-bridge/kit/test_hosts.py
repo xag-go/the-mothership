@@ -80,6 +80,22 @@ def test_row_rules_loaded_once(tool, home, monkeypatch):
     assert "## Helper tiers here" in txt
 
 
+def test_shared_skill_that_is_a_link_is_never_followed(home, monkeypatch):
+    """~/.agents/skills/<skill> can be a link into a knowledge base's own skills folder: that file is not ours to
+    remove (2026-11-23: an install deleted the base's frugal-delegate/SKILL.md through the link, then crashed)."""
+    real = home / "base" / "skills" / "frugal-delegate"
+    real.mkdir(parents=True)
+    text = open(os.path.join(KIT_SKILLS, "frugal-delegate", "SKILL.md")).read()
+    real.joinpath("SKILL.md").write_text(text)
+    shared = home / ".agents" / "skills"
+    shared.mkdir(parents=True)
+    (shared / "frugal-delegate").symlink_to(real)
+    FH.build(home, ["codex"], monkeypatch, S, HOSTS)
+    assert install("codex") == 0
+    assert real.joinpath("SKILL.md").read_text() == text
+    assert (shared / "frugal-delegate").is_symlink()
+
+
 def test_detection_binary_or_own_config_not_shared_dirs(home, monkeypatch):
     monkeypatch.setattr(S.shutil, "which", lambda b: None)
     (home / ".gemini").mkdir()
@@ -169,6 +185,18 @@ def test_caps(home, monkeypatch):
     assert install("hermes") == 1
     rep = S.GlobalSetup().check()
     assert "over 20000 chars" in rep and rep.startswith("PROBLEMS")
+
+
+def test_hermes_cap_from_its_config(home, monkeypatch):
+    FH.build(home, ["hermes"], monkeypatch, S, HOSTS)
+    (home / ".hermes" / "config.yaml").write_text("model: x\ncontext_file_max_chars: 48000  # set by the owner\n")
+    (home / ".hermes" / "SOUL.md").write_text("x" * 21000 + "\n")
+    install("hermes")
+    rep = S.GlobalSetup().check()
+    assert "over 20000 chars" not in rep and "over 48000" not in rep
+    (home / ".hermes" / "SOUL.md").write_text("x" * 49000 + "\n")
+    install("hermes")
+    assert "over 48000 chars (context_file_max_chars in config.yaml)" in S.GlobalSetup().check()
 
 
 def test_codex_override_file_wins(home, monkeypatch):
@@ -614,7 +642,7 @@ def test_shared_copy_kept_while_an_installed_host_reads_it(home, monkeypatch):
     assert install("gemini", "codex") == 0
     assert install("gemini", "codex") == 0                 # refresh: gemini still reads the shared folder
     assert (home / ".agents" / "skills" / "frugal-delegate" / "SKILL.md").exists()
-    assert (home / ".codex" / "skills" / "frugal-delegate" / "SKILL.md").exists()
+    assert not (home / ".codex" / "skills" / "frugal-delegate").exists()   # codex reads the shared copy: no second one
 
 
 def test_user_edited_shared_copy_kept(home, monkeypatch):
@@ -637,3 +665,49 @@ def test_old_shared_copy_identical_to_kit_removed_empty_folder_left(home, monkey
     assert not sk.exists()
     assert (home / ".agents" / "skills").is_dir()          # left for Skeleton Base to remove
     assert (home / ".codex" / "skills" / "frugal-delegate" / "SKILL.md").exists()
+
+
+# ---- Codex compact_prompt (top-level TOML key, written before the first [table])
+def test_toml_top_level_inserted_before_first_table():
+    text = '[profiles.work]\nmodel = "a"\n'
+    out, notes = HOSTS.toml_apply(text, [("", "compact_prompt", "hi")])
+    assert out == 'compact_prompt = "hi"  # frugal-bridge\n[profiles.work]\nmodel = "a"\n'
+    assert notes == []
+
+
+def test_toml_top_level_no_table_appends_and_rerun_is_idempotent():
+    once, _ = HOSTS.toml_apply('approval_policy = "on-request"\n', [("", "compact_prompt", "x")])
+    assert once == 'approval_policy = "on-request"\ncompact_prompt = "x"  # frugal-bridge\n'
+    again, notes = HOSTS.toml_apply(once, [("", "compact_prompt", "x")])
+    assert again == once and notes == []
+    changed, _ = HOSTS.toml_apply(once, [("", "compact_prompt", "y")])
+    assert changed.count("compact_prompt") == 1 and 'compact_prompt = "y"  # frugal-bridge' in changed
+
+
+def test_toml_top_level_untagged_user_value_left_alone():
+    text = 'compact_prompt = "mine"\n[t]\nk = 1\n'
+    out, notes = HOSTS.toml_apply(text, [("", "compact_prompt", "frugal")])
+    assert out == text
+    assert any("left as is" in n for n in notes)
+
+
+def test_codex_install_writes_compact_prompt(home, monkeypatch):
+    tomllib = pytest.importorskip("tomllib")
+    FH.build(home, ["codex"], monkeypatch, S, HOSTS)
+    assert install("codex") == 0
+    cfg = read(home, ".codex/config.toml")
+    assert 'compact_prompt = ' in cfg and cfg.count("# frugal-bridge") >= 1
+    parsed = tomllib.loads(cfg)
+    assert parsed["compact_prompt"] == HOSTS.CODEX_COMPACT_PROMPT
+    assert parsed["approval_policy"] == "on-request"                  # the user's own key untouched
+    assert HOSTS.host_changes("claude-code") == []
+
+
+def test_codex_uninstall_removes_compact_prompt(home, monkeypatch):
+    FH.build(home, ["codex"], monkeypatch, S, HOSTS)
+    before = read(home, ".codex/config.toml")
+    assert install("codex") == 0
+    assert "compact_prompt" in read(home, ".codex/config.toml")
+    assert S.main(["setup.py", "uninstall", "--global"]) == 0
+    assert read(home, ".codex/config.toml") == before
+    assert "compact_prompt" not in (read(home, ".codex/config.toml") or "")
