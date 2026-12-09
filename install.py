@@ -33,7 +33,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.34"
+VERSION = "1.2.35"
 ROOT = Path(__file__).resolve().parent
 LOCK = "components.lock"
 STATE = ".mothership.json"
@@ -2086,9 +2086,16 @@ class Mothership:
         """After the products' undo: a file that was in the base, is gone now and is not one of the products'
         own files is put back from the backup archive (a product must never take your data with it)."""
         now = file_index(base)
+        skills = os.path.realpath(base / "skills")
+
+        def skill_link(rel, h):
+            # Skeleton Base 1.8.15+ connect links the base's skills into tool skill folders (some live in the base,
+            # e.g. engines/agents-skills); disconnect removes only its own links, so such a link is the product's
+            t = os.path.realpath(os.path.join(os.path.dirname(base / rel), h[5:])) if h.startswith("link:") else ""
+            return t == skills or t.startswith(skills + os.sep)
         lost = [rel for rel, h in sorted(before.items())
                 if rel not in now and rel not in OWNED and not rel.startswith(OWNED_PREFIXES) and h not in known
-                and str(base / rel) not in dropped]
+                and str(base / rel) not in dropped and not skill_link(rel, h)]
         if not lost:
             return
         if not archive:

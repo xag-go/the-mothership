@@ -5,11 +5,14 @@ copy. Set FRUGAL_BRIDGE_SRC to its path (default: ~/frugal-bridge); they are ski
 All people, projects and facts in these tests are fake.
 """
 import datetime as dt
+import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -22,8 +25,17 @@ from unittest import mock
 REPO = pathlib.Path(__file__).resolve().parent.parent
 BRAIN = REPO / "tools" / "brain.py"
 # tests must never read the real tool homes: drop them (a test that needs one sets it itself)
-for _v in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME", "FRUGAL_HOME", "GEMINI_CLI_HOME", "COPILOT_HOME",
-           "OPENCLAW_STATE_DIR", "OPENCLAW_HOME"):      # the live environment never steers a test (1.7.5)
+_TOOL_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME", "FRUGAL_HOME", "GEMINI_CLI_HOME", "COPILOT_HOME",
+              "OPENCLAW_STATE_DIR", "OPENCLAW_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+# 1.8.15 leak guard: the real places a test must never write, noted before the environment is cleaned
+_REAL_HOME = pathlib.Path(os.path.expanduser("~"))
+_REAL_DIRS = sorted({str(pathlib.Path(x).resolve()) for x in
+                     [os.environ.get(v) for v in _TOOL_VARS if os.environ.get(v)]
+                     + [_REAL_HOME / d for d in (".agents/skills", ".claude", ".codex", ".gemini", ".hermes", ".copilot",
+                                                 ".config/skeleton-base", ".frugal-bridge")]
+                     if os.path.isdir(x)})
+_SUITE_START = time.time()
+for _v in _TOOL_VARS:                                   # the live environment never steers a test (1.7.5)
     os.environ.pop(_v, None)
 
 FRUGAL_SRC = pathlib.Path(os.environ.get("FRUGAL_BRIDGE_SRC") or os.path.expanduser("~/frugal-bridge"))
@@ -54,6 +66,42 @@ def force_rmtree(path):
 
 
 _ISOLATED_HOME = tempfile.TemporaryDirectory(prefix="skb-home-")    # a test never sees the real home
+# 1.8.15: in-process tests too (brain_module(), Connector): HOME itself points at the fake home for the whole run, so
+# home_dir() and ~ can never reach the real ~/.agents/skills (a link to the live base's skills: a test wrote base-x there).
+os.environ["HOME"] = _ISOLATED_HOME.name
+
+
+def _leaks(since=None):
+    """Files under the real tool homes changed during this run that name a test temp folder (skb-...)."""
+    since = _SUITE_START if since is None else since
+    mark = re.compile(r"skb-[a-z]*-?[a-z0-9_]{6,}")
+    out = []
+    for d in _REAL_DIRS:
+        for dp, dns, fns in os.walk(d, followlinks=False):
+            dns[:] = [x for x in dns if x not in ("projects", "sessions", "logs", "cache", "node_modules", ".git",
+                                                  "file-history", "shell-snapshots", "todos", "debug", "statsig")]
+            for fn in fns:
+                f = os.path.join(dp, fn)
+                try:
+                    st = os.lstat(f)
+                    if st.st_mtime < since or st.st_size > 1_000_000 or not stat.S_ISREG(st.st_mode):
+                        continue
+                    with open(f, encoding="utf-8", errors="ignore") as h:
+                        if mark.search(h.read()):
+                            out.append(f)
+                except OSError:
+                    pass
+            for x in dns:                               # a folder named after a test fixture is a leak too
+                if x.startswith(("base-x", "skb-")) and os.lstat(os.path.join(dp, x)).st_mtime >= since:
+                    out.append(os.path.join(dp, x))
+    return out
+
+
+def tearDownModule():
+    """1.8.15: fail the run when any test wrote into the real tool homes (owner 2026-12-09: tests leave no trace)."""
+    leaked = _leaks()
+    if leaked:
+        raise AssertionError("tests wrote into the real tool homes: " + ", ".join(leaked[:10]))
 _FAKE_BIN = tempfile.TemporaryDirectory(prefix="skb-bin-")          # programs on PATH: only the ones a test makes
 
 
@@ -2888,11 +2936,12 @@ class EveryToolTests(ToolHome):
                      (".config/zed/settings.json", "// keep"), (".junie/allowlist.json", "// mine"),
                      (".factory/settings.json", "// droid"), (".codex/config.toml", "# mine")):
             self.assertIn(c, (h / f).read_text(), f"{f}: comments kept")
-        # skills: once, in ~/.agents/skills
-        for sk in ("base-ingest", "base-lint", "base-home"):
-            t = (h / f".agents/skills/{sk}/SKILL.md").read_text()
-            self.assertTrue(t.startswith(f"---\nname: {sk}\n"), sk)
-            self.assertIn(b, t)
+        # skills: once, in ~/.agents/skills; the base's skills are links to the base's own folders (1.8.15)
+        for sk in ("base-ingest", "base-lint"):
+            self.assertEqual(os.readlink(h / f".agents/skills/{sk}"), str(self.base / "skills" / sk), sk)
+        t = (h / ".agents/skills/base-home/SKILL.md").read_text()
+        self.assertTrue(t.startswith("---\nname: base-home\n"))
+        self.assertIn(b, t)
         self.assertFalse((h / ".claude/skills").exists() or (h / ".cursor/skills").exists())
         # states: watch.json after one pipeline run
         self.ok("watch", "--once", "--no-commit")
@@ -5755,10 +5804,12 @@ class LiveGapsTests(ToolHome):
         self.write(self.home, ".gemini/settings.json", "{}\n")
         self.ok("connect")
         f = self.home / ".agents/skills/base-lint/SKILL.md"
-        f.write_text("# my own lint skill\n")
+        self.assertTrue(f.parent.is_symlink(), "1.8.15: a link into the base's own skill")
+        f.write_text("# my own lint skill\n")           # written through the link: the base's own file changes
         r = self.ok("connect")
-        self.assertIn("changed since connect", r.stdout)
+        self.assertTrue(f.parent.is_symlink(), r.stdout)
         self.assertEqual(f.read_text(), "# my own lint skill\n")
+        self.assertEqual((self.base / "skills/base-lint/SKILL.md").read_text(), "# my own lint skill\n")
 
 
 class FullScanTests(ToolHome):
@@ -6174,8 +6225,7 @@ class SkillsPerToolTests(ToolHome):
         self.write(sk, "references/a.md", "ref\n")
         self.ok("connect")
         dst = self.home / ".hermes/skills/skeleton-base/shared-one"
-        self.assertTrue((dst / "SKILL.md").is_file(), "a real copy first, as today")
-        shutil.rmtree(dst); dst.symlink_to(sk)                       # the owner links it to the one copy
+        self.assertTrue(dst.is_symlink(), "1.8.15: a link to the base's skill, not a copy")
         r = self.ok("connect")
         self.assertTrue(dst.is_symlink(), r.stdout)
         self.assertEqual((sk / "SKILL.md").read_text(), "---\nname: shared-one\ndescription: x\n---\nbody\n")
@@ -6208,7 +6258,7 @@ class HermesExternalDirsTests(ToolHome):
         self.assertEqual(self.hermes_skills(), ["base-home"], r.stdout)
         self.assertTrue((self.home / ".hermes/skills/skeleton-base/base-home/SKILL.md").is_file())
         self.assertTrue((self.base / "skills/base-lint/SKILL.md").is_file(), "the base's own files stay")
-        self.assertTrue(list((self.base / ".brain/backups").rglob("base-lint/SKILL.md")), "archived first")
+        self.assertFalse(os.path.lexists(self.home / ".hermes/skills/skeleton-base/base-lint"), "1.8.15: the link goes")
 
     def test_not_listed_means_every_skill_is_installed_as_today(self):
         self.hermes(f"model: x\nskills:\n  external_dirs:\n    - /somewhere/else\n")
@@ -7062,7 +7112,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.14")
+        self.assertEqual(B.RELEASE, "1.8.15")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8493,7 +8543,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.14")
+        self.assertEqual(B.RELEASE, "1.8.15")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8635,40 +8685,21 @@ class NoDupTests(HomeBase):
         self.assertTrue(any("conflict: `wiki/me/a.md` has `- Language: French`" in l for l in c.log), c.log)
         self.assertTrue(any("duplicate: `wiki/me/b.md`" in l for l in c.log), c.log)
 
-    def test_connect_skips_venv_and_dot_dirs_and_counts_binary_files(self):
+    def test_skill_links_one_link_per_base_skill_and_only_base_home_is_generated(self):
+        """1.8.15: connect links each base skill folder (not its files) and generates base-home only."""
         m = self.brain_module()
         self.write(self.base, "skills/base-x/SKILL.md", "---\nname: base-x\ndescription: d\n---\n\nBody\n")
         self.write(self.base, "skills/base-x/scripts/run.py", "print(1)\n")
-        for d in (".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".hidden", "scripts/.venv"):
-            self.write(self.base, f"skills/base-x/{d}/lib.py", "x = 1\n")
-        (self.base / "skills/base-x/blob.bin").write_bytes(b"\xff\xfe\x00\x01")
+        self.write(self.base, "skills/base-x/venv/lib.py", "x = 1\n")
         c = m.Connector(self.base)
-        out = c.skill_texts(".agents/skills")
-        self.assertIn(".agents/skills/base-x/scripts/run.py", out)
-        self.assertFalse([k for k in out if any(x in k for x in (".venv", "/venv/", "node_modules", "__pycache__",
-                                                                 ".pytest_cache", ".hidden", "blob.bin"))], sorted(out))
-        self.assertEqual(c.skill_skipped, {"skills/base-x/blob.bin"})
+        self.assertEqual(c.skill_links(".agents/skills"),
+                         {f".agents/skills/{d.name}": d for d in sorted((self.base / "skills").iterdir())
+                          if (d / "SKILL.md").is_file()})
+        self.assertEqual(c.skill_links(".agents/skills")[".agents/skills/base-x"], self.base / "skills/base-x")
+        self.assertEqual(sorted(c.skill_texts(".agents/skills")), [".agents/skills/base-home/SKILL.md"])
 
-    def test_connect_skips_venv_and_dot_dirs_and_counts_binary_files_in_the_output(self):
-        m = self.brain_module()
-        self.write(self.base, "skills/base-x/SKILL.md", "---\nname: base-x\ndescription: d\n---\n\nBody\n")
-        (self.base / "skills/base-x/blob.bin").write_bytes(b"\xff\xfe\x00\x01")
-        c = m.Connector(self.base)
-        c.install_skills({}, [".agents/skills"])
-        self.assertEqual(sum("1 file(s) not copied (binary or over 2 MB): skills/base-x/blob.bin" in l for l in c.log), 1, c.log)
 
-    def test_connect_copies_whole_skill_folder_without_git_or_big_files(self):
-        m = self.brain_module()
-        self.write(self.base, "skills/base-x/SKILL.md", "---\nname: base-x\ndescription: d\n---\n\nBody\n")
-        self.write(self.base, "skills/base-x/scripts/run.py", "print(1)\n")
-        self.write(self.base, "skills/base-x/assets/t.md", "asset\n")
-        self.write(self.base, "skills/base-x/.git/config", "x\n")
-        self.write(self.base, "skills/base-x/big.txt", "a" * (2 * 1024 * 1024 + 1))
-        out = m.Connector(self.base).skill_texts(".agents/skills")
-        self.assertIn(".agents/skills/base-x/scripts/run.py", out)
-        self.assertIn(".agents/skills/base-x/assets/t.md", out)
-        self.assertIn("Installed by Skeleton Base `connect`", out[".agents/skills/base-x/SKILL.md"])
-        self.assertFalse([k for k in out if "/.git/" in k or k.endswith("big.txt")])
+
 
 
 # ---------------------------------------------------------------- 1.8.7: one fact one page, structure guards
@@ -8680,7 +8711,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.14")
+        self.assertEqual(B.RELEASE, "1.8.15")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
@@ -8814,11 +8845,10 @@ class Release188Tests(HomeBase):
         with mock.patch.dict(os.environ, {"HOME": str(home)}):
             c = m.Connector(self.base)
             c.install_skills({}, [".agents/skills"])
-        line = [l for l in c.log if "not copied" in l][0]
-        self.assertIn("12 file(s) not copied", line)
-        self.assertIn("skills/base-x/b09.bin", line)
-        self.assertNotIn("b10.bin", line)
-        self.assertIn("and 2 more", line)
+        line = [l for l in c.log if "base-x" in l][0]
+        self.assertIn("linked not copied", line)             # 1.8.15: no copy, so no skipped-file list
+        self.assertFalse([l for l in c.log if "file(s) not copied" in l])
+        self.assertIn("(the base's skill, linked not copied)", line)
 
 
 class SummaryStatusTests(Base):
@@ -10540,3 +10570,180 @@ class RecallReviewP3Tests(HomeBase):
         self.assertIn("`recall-hook --tool hermes` has NO EFFECT today", changelog)
         self.assertIn("NOT installed", changelog)
         self.assertIn("NO EFFECT today", B.recall_hook.__doc__)
+
+
+# ---------------------------------------------------------------- 1.8.15: lint_checks and skills linked, not copied
+class LintChecksTests(HomeBase):
+    """1.8.15: .brain/layout.json lint_checks runs the base's own checks in lint."""
+
+    def checks(self, value):
+        p = self.base / ".brain/layout.json"
+        d = json.loads(p.read_text()) if p.is_file() else {}
+        d["lint_checks"] = value
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(d))
+
+    def script(self, name, body):
+        self.write(self.base, f"ops/{name}.py", body)
+        return shlex.quote(sys.executable) + f" ops/{name}.py"
+
+    def lint_run(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = B.lint(self.base)
+        return rc, err.getvalue()
+
+    def test_ok_command_adds_nothing(self):
+        self.checks([self.script("ok", "print('all good')\n")])
+        rc, err = self.lint_run()
+        self.assertNotIn("lint_checks", err)
+        self.assertEqual(rc, 0, err)
+
+    def test_failing_command_gives_one_error_per_output_line(self):
+        cmd = self.script("drift", "import sys\nprint('copy drift: a.md')\nprint('')\nprint('copy drift: b.md', file=sys.stderr)\nsys.exit(1)\n")
+        self.checks([cmd])
+        rc, err = self.lint_run()
+        self.assertEqual(rc, 2, err)
+        self.assertIn("lint_checks: copy drift: a.md", err)
+        self.assertIn("lint_checks: copy drift: b.md", err)
+        self.assertEqual(sum(l.startswith("lint_checks: ") for l in err.splitlines()), 2, err)
+
+    def test_failing_command_without_output_gives_exit_line(self):
+        cmd = self.script("silent", "import sys\nsys.exit(3)\n")
+        self.checks([cmd])
+        rc, err = self.lint_run()
+        self.assertEqual(rc, 2, err)
+        self.assertIn(f"lint_checks: {cmd}: exit 3", err)
+
+    def test_command_that_cannot_start_gives_one_error_naming_it(self):
+        self.checks(["no-such-program-xyz-1814 --check", 'python3 "unclosed'])
+        rc, err = self.lint_run()
+        self.assertEqual(rc, 2, err)
+        self.assertIn("lint_checks: no-such-program-xyz-1814 --check: cannot run", err)
+        self.assertIn("lint_checks: python3 \"unclosed: cannot run", err)
+
+    def test_missing_bad_or_non_list_key_adds_nothing(self):
+        for value in (None, "python3 x.py", {"a": 1}):
+            if value is None:
+                self.checks([])
+                p = self.base / ".brain/layout.json"
+                d = json.loads(p.read_text()); d.pop("lint_checks"); p.write_text(json.dumps(d))
+            else:
+                self.checks(value)
+            self.assertEqual(B.lint_checks(self.base), [], value)
+        (self.base / ".brain/layout.json").write_text("{not json")
+        self.assertEqual(B.lint_checks(self.base), [])
+
+
+class SkillLinkTests(ToolHome):
+    """1.8.15: connect links each base skill folder into a tool's skills folder (a symlink to BASE/skills/NAME)
+    instead of copying its files; disconnect removes exactly connect's links."""
+
+    def codex(self):
+        self.bins("codex")
+        self.write(self.home, ".codex/config.toml", 'model = "x"\n')
+
+    def base_skill(self, name="shared-x"):
+        sk = self.base / "skills" / name
+        self.write(sk, "SKILL.md", f"---\nname: {name}\ndescription: x\n---\nbody\n")
+        self.write(sk, "references/a.md", "ref\n")
+        return sk
+
+    def dst(self, name="shared-x"):
+        return self.home / ".codex/skills" / name
+
+    def kits(self):
+        return json.loads((self.base / ".kits.json").read_text())["kits"]["base-folder"]["connect"]
+
+    def test_new_link_is_made_and_points_at_the_base_skill(self):
+        self.codex()
+        sk = self.base_skill()
+        self.ok("connect")
+        self.assertTrue(self.dst().is_symlink())
+        self.assertEqual(os.readlink(self.dst()), str(sk))
+        self.assertFalse((self.home / ".codex/skills/base-home").is_symlink())
+        self.assertTrue((self.home / ".codex/skills/base-home/SKILL.md").is_file())
+        self.assertIn(".codex/skills/shared-x", self.kits()["skill_links"])
+
+    def test_connects_own_old_copy_is_replaced_by_the_link_and_archived(self):
+        self.codex()
+        sk = self.base_skill()
+        self.ok("connect")
+        # what an older connect left: real files with records (the link is taken away, the copy put in its place)
+        self.dst().unlink()
+        text_a = "ref\n"
+        self.write(self.home, ".codex/skills/shared-x/references/a.md", text_a)
+        self.write(self.home, ".codex/skills/shared-x/SKILL.md", (sk / "SKILL.md").read_text())
+        k = json.loads((self.base / ".kits.json").read_text())
+        c = k["kits"]["base-folder"]["connect"]
+        c["skill_links"] = []
+        c["skills"][".codex/skills/shared-x/references/a.md"] = {"previous": None, "dirs": [], "sha": B.sha(text_a)}
+        c["skills"][".codex/skills/shared-x/SKILL.md"] = {"previous": None, "dirs": [], "sha": B.sha((sk / "SKILL.md").read_text())}
+        (self.base / ".kits.json").write_text(json.dumps(k))
+        r = self.ok("connect")
+        self.assertTrue(self.dst().is_symlink(), r.stdout)
+        self.assertTrue(list((self.base / ".brain/backups").glob("*/.codex/skills/shared-x/references/a.md")))
+        self.assertNotIn(".codex/skills/shared-x/references/a.md", self.kits()["skills"])
+        self.assertEqual((sk / "references/a.md").read_text(), text_a)
+
+    def test_a_folder_with_the_users_own_file_is_kept(self):
+        self.codex()
+        self.base_skill()
+        self.write(self.home, ".codex/skills/shared-x/notes.md", "mine\n")
+        r = self.ok("connect")
+        self.assertFalse(self.dst().is_symlink())
+        self.assertEqual((self.dst() / "notes.md").read_text(), "mine\n")
+        self.assertIn("kept ~/.codex/skills/shared-x (not connect's copy; the base's skill is not linked there)", r.stdout)
+
+    def test_link_is_removed_when_the_skill_leaves_the_base(self):
+        self.codex()
+        self.base_skill()
+        self.ok("connect")
+        self.assertTrue(self.dst().is_symlink())
+        shutil.rmtree(self.base / "skills/shared-x")
+        self.ok("connect")
+        self.assertFalse(os.path.lexists(self.dst()))
+        self.assertNotIn(".codex/skills/shared-x", self.kits().get("skill_links", []))
+
+    def test_disconnect_removes_only_connects_links(self):
+        self.codex()
+        sk = self.base_skill()
+        self.ok("connect")
+        outside = self.tmp / "elsewhere"
+        outside.mkdir()
+        os.symlink(str(outside), str(self.home / ".codex/skills/mine"))
+        self.ok("disconnect")
+        self.assertFalse(os.path.lexists(self.dst()))
+        self.assertTrue(os.path.islink(self.home / ".codex/skills/mine"), "a link of yours stays")
+        self.assertTrue((sk / "SKILL.md").is_file(), "the base's own files stay")
+
+    def test_big_file_is_reachable_through_the_link(self):
+        self.codex()
+        sk = self.base_skill()
+        big = 2 * 1024 * 1024 + 1
+        (sk / "big.bin").write_bytes(b"a" * big)
+        self.ok("connect")
+        self.assertEqual(os.path.getsize(self.dst() / "big.bin"), big)
+
+
+class LeakGuardTests(unittest.TestCase):
+    """1.8.15: the suite's own guard against writes into the real tool homes."""
+
+    def test_home_is_isolated_for_in_process_tests(self):
+        self.assertEqual(os.environ["HOME"], _ISOLATED_HOME.name)
+        self.assertNotEqual(pathlib.Path(os.path.expanduser("~")).resolve(), _REAL_HOME.resolve())
+        for v in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "GEMINI_CLI_HOME", "XDG_CONFIG_HOME"):
+            self.assertNotIn(v, os.environ)
+
+    def test_guard_finds_a_file_naming_a_test_folder_and_a_fixture_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            live = pathlib.Path(d) / "skills"
+            (live / "base-x").mkdir(parents=True)
+            (live / "base-x" / "SKILL.md").write_text("base at /tmp/skb-test-ab12cd34/base\n")
+            (live / "fine").mkdir()
+            (live / "fine" / "SKILL.md").write_text("nothing\n")
+            with mock.patch(f"{__name__}._REAL_DIRS", [str(live)]):
+                got = _leaks(since=0)
+        self.assertTrue(any(g.endswith("base-x/SKILL.md") for g in got), got)
+        self.assertTrue(any(g.endswith("/base-x") for g in got), got)
+        self.assertFalse(any("fine" in g for g in got), got)

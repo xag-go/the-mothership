@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.35 (2026-12-09)
+- Vendors Skeleton Base 1.8.15 (535d416): `lint` also runs the base's own checks listed in `.brain/layout.json`
+  `lint_checks` (for example a copy registry check), and `connect` links the base's skills into each tool instead of
+  copying them, so tool copies can no longer drift from their source. The Skeleton tests now leave nothing behind in
+  the real tool folders, and fail when they would.
+
 ## v1.2.34 (2026-12-09)
 - Vendors Skeleton Base 1.8.14 (c7807b1): before Codex edits a file with apply_patch, a hook tells it which other
   sessions changed that file (facts only; Codex asks you once to trust the new hook). `recall-hook --tool hermes`

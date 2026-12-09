@@ -32,7 +32,8 @@ Daily use (run inside a base, or pass --root DIR)
   weekly [--no-notify]         write wiki/weekly/YYYY-Www.md now; .brain/notify.json {"command": [...]} gets it
   dashboard                    write wiki/dashboard.md and its .base views (watch does it daily)
   ingest --baseline RAWDIR     mark the raw files of an old folder (e.g. raw/old-wiki) as known: lint stops warning
-  lint                         check the wiki, board, maps and skills (exit 2 on problems)
+  lint                         check the wiki, board, maps and skills (exit 2 on problems); also runs the
+                               commands in .brain/layout.json `lint_checks` (1.8.15, see lint_checks)
   index                        rebuild the page list in wiki/index.md
   map [--force]                draw the base as a mind map: maps/brain.canvas (Obsidian) and
                                maps/brain.html (any browser, offline); init runs it once
@@ -223,7 +224,7 @@ import time
 import urllib.parse
 
 VERSION = "3"
-RELEASE = "1.8.14"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.15"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -1765,6 +1766,38 @@ def summary_missing(root, texts=None):
     return out
 
 
+def lint_checks(root):
+    """1.8.15: the base's own checks, from .brain/layout.json {"lint_checks": ["cmd ...", ...]}. Each command runs
+    with shlex.split (no shell) in the base root, 120 s at most. Exit 0 adds nothing. A non-zero exit gives one error
+    per non-empty output line (or `lint_checks: <cmd>: exit N` when it printed nothing); a command that cannot start,
+    times out or is not a valid string gives one error naming it. A missing key, bad JSON or a non-list adds nothing."""
+    try:
+        d = json.loads(read(pathlib.Path(root) / ".brain/layout.json") or "{}")
+    except ValueError:
+        return []
+    cmds = d.get("lint_checks") if isinstance(d, dict) else None
+    if not isinstance(cmds, list):
+        return []
+    errs = []
+    for cmd in cmds:
+        try:
+            argv = shlex.split(cmd) if isinstance(cmd, str) else None
+            if not argv:
+                raise ValueError("not a command string")
+            r = subprocess.run(argv, cwd=str(root), capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            errs.append(f"lint_checks: {cmd}: cannot run (timed out after 120 s)")
+            continue
+        except (OSError, ValueError) as e:
+            errs.append(f"lint_checks: {cmd}: cannot run ({getattr(e, 'strerror', None) or e})")
+            continue
+        if r.returncode == 0:
+            continue
+        lines = [x.rstrip() for x in (r.stdout + r.stderr).splitlines() if x.strip()]
+        errs += [f"lint_checks: {x}" for x in lines] or [f"lint_checks: {cmd}: exit {r.returncode}"]
+    return errs
+
+
 def lint(root):
     errs, warns = [], []
     names, texts = {}, {}
@@ -1960,6 +1993,7 @@ def lint(root):
 
     warns += duplicate_facts(root, texts)
     warns += [t for l, t in structure_rows(root) if l == "WARN"]       # 1.8.7: guards (INFO rows are doctor-only)
+    errs += lint_checks(root)                                           # 1.8.15: the base's own checks
     for w in warns:
         print("warning:", w, file=sys.stderr)
     for e in errs:
@@ -4608,8 +4642,6 @@ def harnesses_text():
 
 # ---------------------------------------------------------------- connect (pointer blocks, hooks, timer)
 CONNECT_VERSION = "3"
-SKILL_SKIP_DIRS = {"venv", "node_modules", "__pycache__"}      # 1.8.6: not copied by connect (dot-dirs neither)
-SKILL_FILE_MAX = 2 * 1024 * 1024                       # connect copies a skill folder file up to this size (1.8.5)
 CONNECT_FILES = ((".claude", "CLAUDE.md"), (".codex", "AGENTS.md"), (".gemini", "GEMINI.md"))   # + AUTO_TOOLS
 HOOK_EVENTS = ("SessionEnd", "PreCompact")
 FRUGAL_HOSTS = {".claude/CLAUDE.md": "claude-code", ".codex/AGENTS.md": "codex", ".gemini/GEMINI.md": "gemini",
@@ -5931,7 +5963,6 @@ class Connector:
         self.base = pathlib.Path(base).resolve()
         self.home = home_dir()
         self.log = []
-        self.skill_skipped = set()
         self.bdir = None
         self.tools, self.auto_extra = {}, []
         self.needs, self.warn, self._oc_major = {}, {}, None
@@ -6042,7 +6073,8 @@ class Connector:
                "skills": dict(prev.get("skills", {})), "mcp": bool(mcp or prev.get("mcp")),
                "dirs": {k: list(v) for k, v in (prev.get("dirs") or {}).items()},
                "dir_hooks": dict(prev.get("dir_hooks", {})), "registry": dict(prev.get("registry", {})),
-               **{x: prev[x] for x in ("skills_link", "skills_refused", "codex_hooks") if x in prev}}
+               # same order as connect sets them (skill links, then the Codex hook), so a second connect writes the same bytes
+               **{x: prev[x] for x in ("skills_link", "skills_refused", "skill_links", "skill_link_dirs", "codex_hooks") if x in prev}}
 
         never = [x.removeprefix("~/") for x in watch_cfg(self.base).get("never", []) if isinstance(x, str)]
         skip = lambda r: any(fnmatch.fnmatchcase(r, g) or r.startswith(g.rstrip("/") + "/") for g in never)
@@ -6685,39 +6717,23 @@ class Connector:
         return False
 
     def skill_texts(self, root=SKILLS_DIR, base=True):
-        """The files for one skills folder: the base's skills (each SKILL.md with a connect note) and base-home.
-        base=False gives base-home only (the tool reads the base's skills/ itself)."""
-        out = {}
+        """The generated files for one skills folder: base-home's SKILL.md (with a connect note). 1.8.15: the base's
+        own skill folders are not copied here: skill_links links each one. base-home is not generated when
+        BASE/skills/base-home exists (it is linked like the others). base=False (the tool reads the base's skills/
+        itself: Hermes external_dirs): base-home is written there as before."""
+        if base and (self.base / "skills" / "base-home" / "SKILL.md").is_file():
+            return {}
         b = str(self.base)
         note = (f"\n> Installed by Skeleton Base `connect` for the base at `{b}`: run its commands there "
                 f"(`cd {shq(b)}` first, or use `python3 {shq(b + '/tools/brain.py')}`).\n")
-        for sk in sorted((self.base / "skills").glob("*/SKILL.md")) if base else []:
-            files = []
-            for dp, dns, fns in os.walk(sk.parent):              # 1.8.6: no dot-dirs, venvs, caches, node_modules
-                dns[:] = sorted(x for x in dns if not x.startswith(".") and x not in SKILL_SKIP_DIRS)
-                files += [pathlib.Path(dp) / x for x in sorted(fns)]
-            for f in sorted(files):
-                if not f.is_file():
-                    continue
-                try:
-                    if f.stat().st_size > SKILL_FILE_MAX:      # 1.8.5: whole folder is copied, big files are not
-                        raise UnicodeDecodeError("utf-8", b"", 0, 1, "big")
-                    t = f.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    self.skill_skipped.add(rel(f, self.base))     # counted, said once in the connect output
-                    continue
-                if f.name == "SKILL.md":
-                    end = t.find("\n---", 4) if t.startswith("---\n") else -1
-                    if end > 0:
-                        cut = t.find("\n", end + 4)
-                        cut = len(t) if cut < 0 else cut + 1
-                        t = t[:cut] + note + t[cut:]
-                out[f"{root}/{sk.parent.name}/{f.relative_to(sk.parent).as_posix()}"] = t
-        out[f"{root}/base-home/SKILL.md"] = (
+        return {f"{root}/base-home/SKILL.md": (
             "---\nname: base-home\ndescription: The user's knowledge base (Skeleton Base) at " + b + ". Use when "
             "you need context about the user, their projects, clients, people or decisions, or to save durable "
-            "knowledge.\n---\n\n" + pointer_body(self.base) + "\n")
-        return out
+            "knowledge.\n---\n" + note + "\n" + pointer_body(self.base) + "\n")}
+
+    def skill_links(self, root):
+        """1.8.15: {root/NAME: BASE/skills/NAME} for each base skill folder (one with a SKILL.md): connect links them."""
+        return {f"{root}/{sk.parent.name}": sk.parent for sk in sorted((self.base / "skills").glob("*/SKILL.md"))}
 
     def link_skills(self, rec):
         """~/.agents/skills moves WHOLE into BASE/engines/agents-skills (adopted, like the Claude app: link_move,
@@ -6882,22 +6898,25 @@ class Connector:
         return False
 
     def install_skills(self, rec, roots, shared=()):
-        """shared: skills folders whose tool reads the base's skills/ itself (external_dirs): base-home only there.
+        """1.8.15: the base's skills are LINKED, not copied: root/NAME is a symlink to BASE/skills/NAME (see
+        link_base_skills). The generated base-home text is written as before. shared: skills folders whose tool
+        reads the base's skills/ itself (external_dirs): base-home only there, no links.
         A copy connect put there before is archived by the 'gone' step below."""
         if SKILLS_DIR in roots:
             self.link_skills(rec)
         store = rec.setdefault("skills", {})
-        self.skill_skipped = set()
         texts = {r: t for root in roots for r, t in self.skill_texts(root, base=root not in shared).items()}
-        if self.skill_skipped:
-            sk = sorted(self.skill_skipped)
-            self.log.append(f"skills: {len(sk)} file(s) not copied (binary or over 2 MB): " + ", ".join(sk[:10])
-                            + (f" ... and {len(sk) - 10} more" if len(sk) > 10 else ""))
+        links = {}
+        for root in roots:
+            if root not in shared:
+                links.update(self.skill_links(root))
         if any(root in shared for root in roots):
             self.log.append("Hermes reads the base's skills from its skills.external_dirs: only base-home is "
                             "installed in its skills folder")
-        for r in [r for r in store if r not in texts or self.linked_skill(r)]:   # gone, or now a shared link
-            self.drop_skill(store, r)
+        kept = self.link_base_skills(rec, store, links)
+        under = lambda r, ks: any(r == k or r.startswith(k + "/") for k in ks)
+        for r in [r for r in store if (r not in texts and not under(r, kept)) or self.linked_skill(r)]:
+            self.drop_skill(store, r)                        # gone, or now a shared link (kept folders stay)
         if SKILLS_DIR not in roots:
             self.retire_skills_link(rec)
         for r, text in texts.items():
@@ -6919,6 +6938,78 @@ class Connector:
                 self.log.append(f"skills installed in {', '.join(tool_tilde(x) for x in roots)}")
             t["sha"] = sha(text)
             store[r] = t
+
+    def link_base_skills(self, rec, store, links):
+        """1.8.15: root/NAME becomes a symlink (absolute target) to BASE/skills/NAME. Missing: linked. A link into
+        BASE/skills (connect's or yours): left as it is, never written through. A real folder whose every file is
+        connect's own unchanged copy (its record in store with the same sha, or skill_ours): the copies are archived,
+        their records dropped, then the folder is linked. Anything else in it: kept and said, not linked. A link
+        connect made (rec skill_links) for a skill that left BASE/skills, or for a root no longer wanted, goes.
+        Returns the root/NAME folders kept (their copy records stay). Connect's links and their made dirs go to rec."""
+        shared = self.base / "skills"
+        made = set(rec.get("skill_links") or [])
+        dirs_made = list(rec.get("skill_link_dirs") or [])
+        kept = set()
+        for r in sorted(x for x in made if x not in links):
+            p = self.home / r
+            if p.is_symlink() and in_dir(p, shared):
+                p.unlink(); self.log.append(f"{tool_tilde(r)}: link removed (its skill is no longer in the base)")
+            elif os.path.lexists(p):
+                self.log.append(f"kept {tool_tilde(r)} (no longer a link to the base's skills)")
+            made.discard(r)
+        for r, target in sorted(links.items()):
+            p = self.home / r
+            if p.is_symlink():
+                if not in_dir(p, shared):
+                    self.log.append(f"kept {tool_tilde(r)} (a link of your own; the base's skill is not linked there)")
+                continue                                     # a link into the base's skills: nothing to write
+            if not os.path.lexists(p):
+                dirs = self.missing_dirs(r)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(str(target), str(p))
+                dirs_made += [d for d in dirs if d not in dirs_made]
+                made.add(r)
+                self.log.append(f"{tool_tilde(r)} -> {target} (the base's skill, linked not copied)")
+                continue
+            if not p.is_dir():
+                self.log.append(f"kept {tool_tilde(r)} (not a folder; the base's skill is not linked there)")
+                continue
+            ours, other = [], []
+            for dp, dns, fns in os.walk(p):
+                other += [x for x in dns if os.path.islink(os.path.join(dp, x))]
+                for x in fns:
+                    f = pathlib.Path(dp) / x
+                    fr = path_key(f, self.home)
+                    try:
+                        cur = None if f.is_symlink() else read(f)
+                    except (OSError, UnicodeDecodeError):
+                        cur = None
+                    if cur is not None and self.skill_ours(fr, cur, None, store.get(fr)):
+                        ours.append(fr)
+                    else:
+                        other.append(x)
+            if other:
+                self.log.append(f"kept {tool_tilde(r)} (not connect's copy; the base's skill is not linked there)")
+                kept.add(r)
+                continue
+            for fr in ours:
+                self.backup(fr)
+            for k in [k for k in store if k == r or k.startswith(r + "/")]:
+                store.pop(k)
+            shutil.rmtree(p)
+            os.symlink(str(target), str(p))
+            made.add(r)
+            self.log.append(f"{tool_tilde(r)}: connect's copies replaced by a link to the base's skill"
+                            + (f" (copies archived in {rel(self.bdir, self.base)})" if ours and self.bdir else ""))
+        if made:
+            rec["skill_links"] = sorted(made)
+        else:
+            rec.pop("skill_links", None)
+        if dirs_made:
+            rec["skill_link_dirs"] = dirs_made
+        else:
+            rec.pop("skill_link_dirs", None)
+        return kept
 
     def drop_skill(self, store, r):
         """Our copy at R goes (archived first; the file it replaced comes back); a copy you changed stays."""
@@ -6991,7 +7082,8 @@ class Connector:
         if key in via:
             files, st["via"] = [via[key]], via[key]
         home_skill = f"{SKILLS_DIR}/base-home/SKILL.md"
-        if not files and key == ".cursor" and home_skill in rec.get("skills", {}):
+        if not files and key == ".cursor" and (home_skill in rec.get("skills", {})
+                                               or home_skill in rec.get("skill_links", [])):
             files = [home_skill]
         if not files and key == ".aider.conf.yml" and ".aider.conf.yml" in rec["access"]:
             files = [".aider.conf.yml"]
@@ -7433,6 +7525,12 @@ class Connector:
                     p.unlink(); self.log.append(f"removed {tool_tilde(r)}")
             elif p.exists():
                 self.log.append(f"kept {tool_tilde(r)} (changed since connect)")
+        for r in rec.get("skill_links", []):            # 1.8.15: connect's links to the base's skills
+            p = self.home / r
+            if p.is_symlink() and in_dir(p, self.base / "skills"):
+                p.unlink(); self.log.append(f"removed {tool_tilde(r)} (link to the base's skill)")
+            elif os.path.lexists(p):
+                self.log.append(f"kept {tool_tilde(r)} (no longer a link to the base's skills)")
         write_start_block(self.base, self.home, self.log, want=False)
         reg = reg_load(self.base, ENGINES_REG)
         if reg.pop("preset", None) is not None:          # the variables pre-set for absent tools go
@@ -7444,6 +7542,7 @@ class Connector:
                 (self.base / ENGINES_REG).unlink()
             write_env_files(self.base, reg, self.home, self.log)
         self.unadopt_auto()
+        dirs |= set(rec.get("skill_link_dirs", []))            # 1.8.15: the folders connect made for the links
         for d in sorted(dirs, key=lambda x: -x.count("/")):
             d = self.home / d
             if d.is_dir() and not d.is_symlink() and not any(d.iterdir()):
