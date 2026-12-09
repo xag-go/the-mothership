@@ -33,7 +33,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.33"
+VERSION = "1.2.34"
 ROOT = Path(__file__).resolve().parent
 LOCK = "components.lock"
 STATE = ".mothership.json"
@@ -887,10 +887,18 @@ def offsite_open(cipher, key, archive):
     try:
         return proc, tarfile.open(fileobj=proc.stdout, mode="r|gz")
     except (tarfile.TarError, OSError, EOFError) as ex:
-        err = proc.stderr.read().decode(errors="replace").strip()
-        proc.kill()
-        proc.wait()
-        raise Fail(f"{archive} could not be opened with {key} ({cipher}): {err[:300] or ex}")
+        # Close our end of stdout first: openssl may be blocked writing to a full pipe (wrong key = garbage output),
+        # and reading stderr before that would wait forever. After the close it gets EPIPE, exits and stderr ends.
+        proc.stdout.close()
+        try:
+            err = proc.stderr.read().decode(errors="replace").strip()
+        finally:
+            proc.stderr.close()
+            proc.kill()
+            proc.wait()
+        detail = f"{ex}; {err[:300]}" if err else str(ex)
+        raise Fail(f"{archive} could not be opened with {key} ({cipher}): wrong passphrase file or damaged archive "
+                   f"({detail})")
 
 
 def offsite_list(cipher, key, archive):
@@ -922,6 +930,8 @@ def offsite_extract(cipher, key, archive, dest):
                 raise Fail(f"{archive}: unsafe name in the archive ({m.name}); stopped")
             tar.extract(m, dest, **kw)
             n += 1 if m.isreg() else 0
+        while proc.stdout.read(1 << 16):     # read to the end, so openssl is not cut off on its last bytes
+            pass
     except (tarfile.TarError, OSError, EOFError) as ex:
         raise Fail(f"{archive} could not be unpacked ({ex})")
     finally:

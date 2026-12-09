@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.34 (2026-12-09)
+- Vendors Skeleton Base 1.8.14 (c7807b1): before Codex edits a file with apply_patch, a hook tells it which other
+  sessions changed that file (facts only; Codex asks you once to trust the new hook). `recall-hook --tool hermes`
+  exists but has no effect today and is not installed.
+- Fix: `offsite --restore` with a wrong passphrase could hang forever (it waited on openssl's error text while
+  openssl waited for us to read its output). It now stops at once and says the archive could not be opened.
+
 ## v1.2.33 (2026-12-09)
 - Vendors Skeleton Base 1.8.13 (178b80b): recall also reads Claude Code subagent and Hermes sessions; a
   `recall-hook` tells Claude, before an edit, which other sessions changed that file (facts only); the MCP text names

@@ -1805,6 +1805,33 @@ class PublicTests(unittest.TestCase):
         spec.loader.exec_module(m)
         self.assertEqual(m.verify_lock(REPO), [])
 
+    def test_wrong_key_with_big_garbage_output_fails_fast_not_hangs(self):
+        """A wrong key makes openssl write lots of garbage: offsite_open must not wait on stderr while openssl is
+        stuck on a full stdout pipe (it hung the suite once)."""
+        import importlib.util
+        import threading
+        spec = importlib.util.spec_from_file_location("ms_install_hang", REPO / "install.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        noisy = [sys.executable, "-c",
+                 "import sys; sys.stdout.buffer.write(b'x' * 2_000_000); sys.stdout.flush(); "
+                 "sys.stderr.write('bad decrypt'); sys.exit(1)"]
+        m.cipher_cmd = lambda *a, **k: noisy
+        box = {}
+
+        def run():
+            try:
+                m.offsite_open("openssl", "k", "a.enc")
+            except m.Fail as ex:
+                box["err"] = str(ex)
+            except Exception as ex:                     # show anything else in the failure message
+                box["err"] = repr(ex)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(30)
+        self.assertFalse(t.is_alive(), "offsite_open hung on a wrong key")
+        self.assertIn("could not be opened", box.get("err", ""))
+
     def test_check_public_files_and_history(self):
         """Skeleton Base's own check-public on this tree (and its git history when there is one). Your own list of
         words that must never appear: MOTHERSHIP_BLOCKED_WORDS=/path/to/words.txt (kept outside the repo)."""

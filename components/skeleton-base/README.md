@@ -28,4 +28,5 @@ python3 tools/brain.py recall "x"  past sessions: what was asked, changed, ended
 The `recall` command reads the AI tools' own transcripts (read-only). Nothing from them goes into a wiki page;
 only a derived cache lives in `.brain/recall.json`.
 Since 1.8.13 it also reads Claude Code subagent sessions and Hermes sessions (state.db, read-only), and a
-Claude Code PreToolUse hook (`recall-hook`) shows other sessions' changes to a file before an edit.
+PreToolUse hook (`recall-hook`) shows other sessions' changes to a file before an edit: Claude Code, and Codex
+(`apply_patch`, installed by `connect`). `recall-hook --tool hermes` has no effect today (Hermes ignores its `context` key) and is not installed.

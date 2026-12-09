@@ -7062,7 +7062,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.13")
+        self.assertEqual(B.RELEASE, "1.8.14")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8493,7 +8493,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.13")
+        self.assertEqual(B.RELEASE, "1.8.14")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8680,7 +8680,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.13")
+        self.assertEqual(B.RELEASE, "1.8.14")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
@@ -10323,3 +10323,220 @@ class RecallReview5Tests(unittest.TestCase):
         self.assertNotIn("sk-", k)
         self.assertEqual(k, B._title_key("my key sk-" + "abcdefghijklmnopqrstuvwxyz123"))
         self.assertNotEqual(k, B._title_key("renamed"))
+
+
+class RecallToolsTests(HomeBase):
+    """1.8.14: the recall-hook for Codex (apply_patch) and Hermes (write_file, patch): payloads, one-time notices,
+    patches with several files, garbage input, and the Codex hooks.json install (connect and disconnect)."""
+
+    def jl(self, path, lines):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(o) for o in lines) + "\n")
+        return path
+
+    def other_session(self, sid="aaaaaaaa-1111-2222-3333-444444444444"):
+        h = self.home
+        (h / "code").mkdir(exist_ok=True)
+        ts = "2026-12-08T10:00:00Z"
+        f = h / f".claude/projects/-code/{sid}.jsonl"
+        self.jl(f, [
+            {"type": "user", "cwd": str(h / "code"), "message": {"role": "user", "content": "Fix the pricing page"}, "timestamp": ts},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": str(h / "code/pricing.md")}}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Pricing page fixed"}]}},
+        ])
+        return f
+
+    def codex_payload(self, sid, patch, tool="apply_patch"):
+        return json.dumps({"session_id": sid, "transcript_path": None, "cwd": str(self.home / "code"),
+                           "hook_event_name": "PreToolUse", "tool_name": tool, "tool_use_id": "t1",
+                           "tool_input": {"input": patch}})
+
+    def hermes_payload(self, sid, tool, args):
+        return json.dumps({"hook_event_name": "pre_tool_call", "tool_name": tool, "tool_input": args,
+                           "session_id": sid, "cwd": str(self.home / "code"), "extra": {}})
+
+    def patch(self, *paths):
+        body = ["*** Begin Patch"]
+        for p in paths:
+            body += [f"*** Update File: {p}", "@@", "-old", "+new"]
+        return "\n".join(body + ["*** End Patch"])
+
+    def lines_of(self, out):
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"].splitlines()
+
+    def test_codex_patch_with_two_files_shows_the_one_with_history(self):
+        self.other_session()
+        B.recall_digests(self.base, self.home)
+        raw = self.codex_payload("cccc-0000", self.patch("pricing.md", "other.md"))
+        raw = json.dumps({**json.loads(raw), "tool_input": {"input": self.patch(
+            str(self.home / "code/pricing.md"), str(self.home / "code/other.md"))}})
+        out = B.recall_hook(self.base, raw, self.home, tool="codex")
+        self.assertIsNotNone(out)
+        lines = self.lines_of(out)
+        self.assertLessEqual(len(lines), 6)
+        self.assertIn("pricing.md", lines[0])
+        self.assertIn("aaaaaaaa", lines[0])
+        self.assertTrue(lines[-1].startswith("details: brain.py recall --id aaaaaaaa"))
+        self.assertNotIn("other.md", out)
+
+    def test_codex_relative_paths_use_the_payload_cwd_and_once_only(self):
+        self.other_session()
+        B.recall_digests(self.base, self.home)
+        raw = json.dumps({"session_id": "cccc-0000", "cwd": str(self.home / "code"), "tool_name": "apply_patch",
+                          "tool_input": "*** Begin Patch\n*** Add File: pricing.md\n+x\n*** End Patch"})
+        self.assertIsNotNone(B.recall_hook(self.base, raw, self.home, tool="codex"))
+        self.assertIsNone(B.recall_hook(self.base, raw, self.home, tool="codex"), "the second time: nothing")
+
+    def test_codex_own_session_and_other_tools_are_skipped(self):
+        self.other_session()
+        B.recall_digests(self.base, self.home)
+        own = self.codex_payload("aaaaaaaa-1111-2222-3333-444444444444", self.patch(str(self.home / "code/pricing.md")))
+        self.assertIsNone(B.recall_hook(self.base, own, self.home, tool="codex"), "the other session's own id")
+        bash = self.codex_payload("cccc-0000", "ls", tool="Bash")
+        self.assertIsNone(B.recall_hook(self.base, bash, self.home, tool="codex"))
+        claude = self.hook_input_claude("cccc-0000")
+        self.assertIsNone(B.recall_hook(self.base, claude, self.home, tool="codex"), "a Claude edit is not a Codex one")
+
+    def hook_input_claude(self, sid):
+        return json.dumps({"session_id": sid, "cwd": str(self.home / "code"), "tool_name": "Edit",
+                           "tool_input": {"file_path": str(self.home / "code/pricing.md")}})
+
+    def test_hermes_write_file_and_patch_return_context_key(self):
+        self.other_session()
+        B.recall_digests(self.base, self.home)
+        p = str(self.home / "code/pricing.md")
+        out = B.recall_hook(self.base, self.hermes_payload("cccc-0000", "write_file", {"path": p, "content": "x"}),
+                            self.home, tool="hermes")
+        self.assertIn("context", json.loads(out))
+        self.assertIn("aaaaaaaa", json.loads(out)["context"])
+        self.assertIsNone(B.recall_hook(self.base, self.hermes_payload("cccc-0000", "terminal", {"command": "ls"}),
+                                        self.home, tool="hermes"))
+        body = self.patch(p)
+        self.assertIsNotNone(B.recall_hook(self.base, self.hermes_payload("eeee", "patch", {"patch": body}),
+                                           self.home, tool="hermes"))
+
+    def test_many_files_show_at_most_three_and_six_lines(self):
+        # every named file has history (5 files, 3 shown): the output stays within 6 lines
+        for i in range(5):
+            f = self.home / f"code/x{i}.md"
+            self.jl(self.home / f".claude/projects/-code/bbbb{i:04d}-1111-2222-3333-444444444444.jsonl", [
+                {"type": "user", "cwd": str(self.home / "code"), "message": {"role": "user", "content": f"Edit {i}"}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "e1", "name": "Write", "input": {"file_path": str(f)}}]}},
+                {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": f"File {i} done"}]}},
+            ])
+        B.recall_digests(self.base, self.home)
+        raw = json.dumps({"session_id": "dddd-0000", "cwd": str(self.home / "code"), "tool_name": "apply_patch",
+                          "tool_input": {"input": self.patch(*[f"x{i}.md" for i in range(5)])}})
+        out = B.recall_hook(self.base, raw, self.home, tool="codex")
+        lines = self.lines_of(out)
+        self.assertLessEqual(len(lines), 6)
+        self.assertIn("2 more file(s) not shown", out)
+
+    def test_garbage_stdin_is_silent_and_exit_zero(self):
+        for junk in ("", "not json", "[]", '{"tool_name": "apply_patch"}', '{"tool_input": 5}'):
+            self.assertIsNone(B.recall_hook(self.base, junk, self.home, tool="codex"))
+            self.assertIsNone(B.recall_hook(self.base, junk, self.home, tool="hermes"))
+            r = run(self.base / "tools" / "brain.py", "recall-hook", "--tool", "hermes", "--base", str(self.base),
+                    inp=junk, env={"HOME": str(self.home)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "")
+
+    def test_cli_codex_and_hermes_commands_print_their_format(self):
+        self.other_session()
+        B.recall_digests(self.base, self.home)
+        cmd = B.recall_hook_cmd(self.base, "codex")
+        self.assertIn("--tool codex", cmd)
+        self.assertNotIn("--tool", B.recall_hook_cmd(self.base))            # claude-code: unchanged command
+        p = subprocess.run(["sh", "-c", cmd], input=self.codex_payload("iiii", self.patch(str(self.home / "code/pricing.md"))),
+                           capture_output=True, text=True, env=test_env(HOME=str(self.home), PATH=os.environ["PATH"]))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("hookSpecificOutput", json.loads(p.stdout))
+        hcmd = B.recall_hook_cmd(self.base, "hermes")
+        p = subprocess.run(["sh", "-c", hcmd], input=self.hermes_payload("jjjj", "write_file", {"path": str(self.home / "code/pricing.md")}),
+                           capture_output=True, text=True, env=test_env(HOME=str(self.home), PATH=os.environ["PATH"]))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("context", json.loads(p.stdout))
+
+    def test_connect_writes_the_codex_hook_once_and_disconnect_keeps_others(self):
+        self.write(self.home, ".claude.json", "{}\n")
+        self.write(self.home, ".codex/config.toml", "")
+        frugal = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "frugal-stop # frugal-bridge-hook"}]}]}}
+        self.write(self.home, ".codex/hooks.json", json.dumps(frugal))
+        self.hb("connect", "--base", str(self.base))
+        self.hb("connect", "--base", str(self.base))
+        data = json.loads((self.home / ".codex/hooks.json").read_text())
+        pre = data["hooks"]["PreToolUse"]
+        self.assertEqual(len(pre), 1)
+        self.assertEqual(pre[0]["matcher"], "apply_patch")
+        self.assertIn("recall-hook --tool codex", pre[0]["hooks"][0]["command"])
+        self.assertEqual(data["hooks"]["Stop"], frugal["hooks"]["Stop"], "Frugal-Bridge's own entry is kept")
+        self.hb("disconnect", "--base", str(self.base))
+        left = json.loads((self.home / ".codex/hooks.json").read_text())
+        self.assertNotIn("PreToolUse", left["hooks"])
+        self.assertEqual(left["hooks"]["Stop"], frugal["hooks"]["Stop"])
+
+    def test_connect_leaves_an_invalid_codex_hooks_file_alone(self):
+        self.write(self.home, ".codex/config.toml", "")
+        self.write(self.home, ".codex/hooks.json", "{not json")
+        r = self.hb("connect", "--base", str(self.base))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.home / ".codex/hooks.json").read_text(), "{not json")
+
+
+class RecallReviewP3Tests(HomeBase):
+    """1.8.14 review: a re-add after a hand removal takes a fresh backup; a moved base updates our one Codex entry;
+    removing a group before a later one says so; Hermes has no effect and is documented as such."""
+
+    def codex_home(self, text):
+        self.write(self.home, ".codex/config.toml", "")
+        self.write(self.home, ".codex/hooks.json", text)
+
+    def test_readd_after_hand_removal_takes_a_fresh_backup(self):
+        self.write(self.home, ".claude.json", "{}\n")
+        self.codex_home(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "a"}]}]}}))
+        self.hb("connect", "--base", str(self.base))
+        # the user removes our entry by hand and adds a setting of their own
+        cur = json.loads((self.home / ".codex/hooks.json").read_text())
+        cur["hooks"].pop("PreToolUse")
+        cur["notify"] = "by-hand"
+        (self.home / ".codex/hooks.json").write_text(json.dumps(cur))
+        self.hb("connect", "--base", str(self.base))                  # re-adds ours
+        self.hb("disconnect", "--base", str(self.base))
+        left = json.loads((self.home / ".codex/hooks.json").read_text())
+        self.assertEqual(left.get("notify"), "by-hand", "a stale backup would have dropped the hand edit")
+        self.assertNotIn("PreToolUse", left["hooks"])
+
+    def test_moved_base_updates_the_one_entry_in_place(self):
+        old = {"hooks": {"PreToolUse": [{"matcher": "apply_patch", "hooks": [{"type": "command", "command":
+               "python3 /old/brain.py recall-hook --tool codex --base /old # skeleton-recall-hook"}]}]}}
+        self.write(self.home, ".claude.json", "{}\n")
+        self.codex_home(json.dumps(old))
+        self.hb("connect", "--base", str(self.base))
+        text = (self.home / ".codex/hooks.json").read_text()
+        self.assertEqual(text.count("# skeleton-recall-hook"), 1)
+        self.assertNotIn("/old/brain.py", text)
+        self.assertIn(str(self.base), text)
+
+    def test_removal_before_a_later_group_says_codex_may_ask_again(self):
+        self.write(self.home, ".claude.json", "{}\n")
+        self.codex_home(json.dumps({"hooks": {}}))
+        self.hb("connect", "--base", str(self.base))
+        cur = json.loads((self.home / ".codex/hooks.json").read_text())
+        cur["hooks"]["PreToolUse"].append({"matcher": "Bash", "hooks": [{"type": "command", "command": "later"}]})
+        (self.home / ".codex/hooks.json").write_text(json.dumps(cur))
+        r = self.hb("disconnect", "--base", str(self.base))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Codex may ask you to trust the later hooks again", r.stdout)
+        left = json.loads((self.home / ".codex/hooks.json").read_text())
+        self.assertEqual(left["hooks"]["PreToolUse"], [{"matcher": "Bash", "hooks": [{"type": "command", "command": "later"}]}])
+
+    def test_hermes_tool_is_documented_as_no_effect(self):
+        changelog = (REPO / "CHANGELOG.md").read_text()
+        self.assertIn("`recall-hook --tool hermes` has NO EFFECT today", changelog)
+        self.assertIn("NOT installed", changelog)
+        self.assertIn("NO EFFECT today", B.recall_hook.__doc__)

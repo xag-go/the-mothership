@@ -2,6 +2,16 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.14 - 2026-12-09
+
+- `recall-hook` also works for Codex and Hermes: `recall-hook --tool codex` (its `apply_patch` edits: every file the
+  patch names) and `recall-hook --tool hermes` (its `write_file` and `patch` calls). Claude Code is unchanged.
+- At most 3 files are shown per edit, 5 lines in all. Same facts-only notice; once per session and file; never blocks.
+- `connect` adds the Codex hook to `~/.codex/hooks.json` (once; Codex asks you to trust it once). `disconnect` removes
+  only that entry.
+- `recall-hook --tool hermes` has NO EFFECT today: Hermes' `pre_tool_call` ignores the `context` key the hook prints.
+  Hermes is NOT installed by `connect` (its shell hooks need consent first).
+
 ## v1.8.13 - 2026-12-09
 
 - `recall` reads Claude Code subagent sessions too (their transcripts under a session's `subagents/` folder). They are
