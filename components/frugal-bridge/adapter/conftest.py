@@ -37,3 +37,46 @@ def _remove_pytest_basetemp(request, tmp_path_factory):
             root.rmdir()
         except OSError:
             pass
+
+
+# Leak guard (2026-12-09, owner: tests leave no trace in the live tool homes). The real tool homes are noted at import,
+# before any fixture changes the environment; at the end of the session every file there changed during the run that
+# names this run's pytest temp folder fails the run (a 2026-11-18 run left a Copilot hook pointing into /tmp/pytest-of-...).
+import os as _os
+import re as _re
+import time as _time
+
+_REAL_DIRS = sorted({_os.path.realpath(d) for d in
+                     [_os.environ.get(v) for v in ISOLATE_UNSET + ("FRUGAL_HOME",) if _os.environ.get(v)]
+                     + [_os.path.expanduser(x) for x in ("~/.claude", "~/.codex", "~/.hermes", "~/.gemini", "~/.copilot",
+                                                         "~/.agents/skills", "~/.frugal-bridge", "~/.config/frugal-bridge")]
+                     if _os.path.isdir(d)})
+_START = _time.time()
+_SKIP = {"projects", "sessions", "logs", "cache", "node_modules", ".git", "file-history", "shell-snapshots", "todos"}
+
+
+def leaks(dirs=None, since=None, mark=_re.compile(r"pytest-of-[^/\s\"]+/pytest-\d+")):
+    """Files under the real tool homes changed since the run started that name a pytest temp folder."""
+    out = []
+    for d in (_REAL_DIRS if dirs is None else dirs):
+        for dp, dns, fns in _os.walk(d):
+            dns[:] = [x for x in dns if x not in _SKIP]
+            for fn in fns:
+                f = _os.path.join(dp, fn)
+                try:
+                    st = _os.lstat(f)
+                    if st.st_mtime < (_START if since is None else since) or st.st_size > 1_000_000:
+                        continue
+                    with open(f, encoding="utf-8", errors="ignore") as h:
+                        if mark.search(h.read()):
+                            out.append(f)
+                except OSError:
+                    pass
+    return out
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_leak_into_real_homes():
+    yield
+    found = leaks()
+    assert not found, "tests wrote into the real tool homes: " + ", ".join(found[:10])

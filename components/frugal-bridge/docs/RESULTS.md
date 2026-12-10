@@ -1499,3 +1499,16 @@ Codex reads two skill folders: its own `$CODEX_HOME/skills` and the shared `~/.a
   old behaviour stays (copy into `$CODEX_HOME/skills`).
 - Tests: new `test_codex_skills_once_when_agents_skills_serves_them`; `test_shared_copy_kept_while_an_installed_host_reads_it`
   now expects no Codex copy when Gemini's shared copies serve it. 322 passed, 11 skipped (kit + adapter). `RELEASE = "2.65"`.
+
+### 2.66 Release: the folder's `.kits.json` records the Frugal-Bridge release (2026-12-10, user "kmmelhom")
+A base's products page read Frugal-Bridge's release only from The Mothership's install record: `.kits.json` held
+`version` (the rules-block format, "6") and no release, so without The Mothership the page showed "format 6".
+- `kit/setup.py`: the project install writes `"release": RELEASE` in its `.kits.json` entry; `resync` (run by the
+  user-level install for the base it serves) refreshes it, since it rewrites that folder's rules block too.
+  `version` keeps its meaning (block format; the newer-block guard reads it).
+- Skeleton Base's products generator already reads a kit's own `release` first, the Mothership record second.
+- Also ships the leak-guard tests (68c3adc). Tests: new `test_kits_entry_records_the_release`,
+  `test_resync_refreshes_the_recorded_release` (both failed before the change). The real-Hermes plugin test's probe
+  reads `schema_extension` from `agent/subagents/routes.py` (Hermes moved it), the old place as fallback.
+  327 passed, 11 skipped. `RELEASE = "2.66"`.
+

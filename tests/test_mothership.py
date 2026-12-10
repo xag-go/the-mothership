@@ -206,6 +206,32 @@ class InstallTests(Base):
         self.assertFalse((self.home / ".local/share/the-mothership/journal.json").exists())
         self.assertIn("check: OK", self.ms("check"))
 
+    def test_products_page_written_after_the_record(self):
+        """1.2.37: wiki/products.md is generated after the install record (.mothership.json), so it shows this
+        release of The Mothership and of each component at once, not the previous record until the next watch run."""
+        def check():
+            page = (self.base / "wiki/products.md").read_text()
+            st = self.state()
+            self.assertIn(f"| the-mothership | {st['mothership']} |", page)
+            for n in ("frugal-bridge", "skeleton-base"):
+                self.assertIn(f"| {n} | {st['components'][n]['release']} |", page)
+            # Frugal-Bridge 2.66+ records its own release in the base's .kits.json (the page reads it there first)
+            kits = json.loads((self.base / ".kits.json").read_text())["kits"]
+            self.assertEqual(kits["frugal-bridge"]["release"], st["components"]["frugal-bridge"]["release"])
+        self.ms("--yes")
+        check()
+        # an update: the page was last built from an older record (the watch builds it during the steps)
+        st = self.state()
+        st["mothership"] = "1.0.0"
+        st["components"]["skeleton-base"]["release"] = "1.0.0"
+        (self.base / ".mothership.json").write_text(json.dumps(st, indent=2) + "\n")
+        self.py(self.base / "tools/brain.py", "products", "--root", self.base)
+        self.assertIn("| the-mothership | 1.0.0 |", (self.base / "wiki/products.md").read_text())
+        self.ms("update", "--yes")
+        check()
+        out = self.py(self.base / "tools/brain.py", "lint", "--root", self.base, rc=None)
+        self.assertIn(" 0 problem(s)", out)
+
     def test_rerun_is_byte_identical(self):
         self.user_files()
         self.ms("--yes")
@@ -914,13 +940,14 @@ class FrugalGlobalRefreshTests(Base):
     in global.json stays. VERSION (the rules-block marker) is not compared."""
 
     def kit_copy(self, name, release, marker, drop_codex_stop=False):
-        """A copy of the vendored Frugal-Bridge with RELEASE set to `release` (None: no RELEASE line, an old kit)."""
+        """A copy of the vendored Frugal-Bridge with RELEASE set to `release` (None: no release number, an old kit)."""
         dst = self.tmp / name
         shutil.copytree(FB_VENDOR, dst)
         s = dst / "kit" / "setup.py"
         text = s.read_text()
         if release is None:
-            text = re.sub(r'^RELEASE = .*\n', "", text, count=1, flags=re.M)
+            # no release number (the installer reads release 0); the name stays, since this code uses it (2.66+)
+            text = re.sub(r'^RELEASE = .*$', "RELEASE = None", text, count=1, flags=re.M)
         else:
             text = re.sub(r'^RELEASE = "[^"]*"', f'RELEASE = "{release}"', text, count=1, flags=re.M)
         s.write_text(text)
@@ -1145,6 +1172,7 @@ USER_RULES = "# My own rules\n\nAlways cite the page you used.\n\n"
 CONNECT_COPIES = {"engines.json", "engines", "engines/agents-skills", ".brain/backups/engines-env.json"}   # made by connect inside the base
 PRODUCT_FILES = {"wiki/glossary.md", "wiki/how-this-base-works.md", "wiki/sessions.md", "wiki/memories.md",
                  "wiki/dashboard.md", "wiki/decisions-newest.base", "wiki/projects-by-status.base", "wiki/stale-pages.base", "wiki/plans.md",
+                 "wiki/products.md", "wiki/server.md",
                  ".kits.json", ".mothership.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".gitignore",
                  ".claude/settings.json", ".gemini/settings.json", "maps/brain.html", ".brain/map.json",
                  ".brain/search.db", ".brain/collector.lock", ".brain/watch.lock", ".brain/kick"}

@@ -33,7 +33,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.2.36"
+VERSION = "1.2.37"
 ROOT = Path(__file__).resolve().parent
 LOCK = "components.lock"
 STATE = ".mothership.json"
@@ -58,7 +58,11 @@ OWNED = {".kits.json", STATE, "AGENTS.md", "CLAUDE.md", "GEMINI.md", ".gitignore
          ".brain/watch.lock", ".brain/collector.lock", ".brain/kick",
          # pages Skeleton Base 1.7.4+ writes itself (it keeps them on uninstall when the owner added text)
          "wiki/glossary.md", "wiki/how-this-base-works.md", "wiki/sessions.md", "wiki/memories.md", "wiki/dashboard.md",
-         "wiki/decisions-newest.base", "wiki/projects-by-status.base", "wiki/stale-pages.base", "wiki/plans.md"}
+         "wiki/decisions-newest.base", "wiki/projects-by-status.base", "wiki/stale-pages.base", "wiki/plans.md",
+         "wiki/products.md", "wiki/server.md"}   # 1.2.37: the products and server pages (Skeleton Base 1.7.7+)
+# builds the base's products page with the base's own brain.py (argv: brain.py, base)
+PRODUCTS_PAGE_PY = ("import importlib.util, sys; s = importlib.util.spec_from_file_location('brain', sys.argv[1]); "
+                    "b = importlib.util.module_from_spec(s); s.loader.exec_module(b); b.products_page(sys.argv[2])")
 OWNED_PREFIXES = (".brain/pycache/", "wiki/weekly/")
 STEPS = ("stage", "base-init", "frugal-project", "connect", "frugal-global", "frugal-kit-key", "claude-access", "reconnect",
          "systemd", "checks")
@@ -1855,6 +1859,18 @@ class Mothership:
         j = mothership_home() / "journal.json"
         if j.exists():
             j.unlink()
+        # 1.2.37: the products page is built from this record, so build it after the record is written (the watch
+        # may have built it during the steps from the previous record, and kept it until its next daily run)
+        # (only the page: `brain.py products` also rebuilds wiki/index.md, which the watch does on its next pass, and an
+        # index changed by the installer would be kept by the uninstall as if it were yours)
+        brain = self.base / "tools" / "brain.py"
+        if brain.is_file():
+            rc, out = self.py("-c", PRODUCTS_PAGE_PY, brain, self.base, check=False)
+            if rc:
+                self.say("- products page: not rebuilt (" + (out.strip().splitlines() or ["?"])[-1] + "); "
+                         "run `python3 tools/brain.py products` in the base")
+            else:                                       # the map shows the page too (a re-run draws the same map)
+                self.py(brain, "map", "--root", self.base, check=False)
 
     def summary(self, base, report, old):
         new = lock_summary(self.payload)

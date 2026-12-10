@@ -198,7 +198,10 @@ os.environ["HERMES_HOME"] = sys.argv[2]             # from here on: the isolated
 from hermes_cli.plugins import PluginManager
 from hermes_cli.config import load_config_readonly
 from agent.delegation_registry import get_active_provider
-from tools.delegate_tool_routes import schema_extension
+try:  # Hermes Dec 2026 moved the delegation runtime to agent/subagents/ (4ae91d1a13)
+    from agent.subagents.routes import schema_extension
+except ImportError:
+    from tools.delegate_tool_routes import schema_extension
 PluginManager().discover_and_load()
 cfg = load_config_readonly()["delegation"]
 p = get_active_provider(cfg)

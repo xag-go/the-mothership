@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.37 (2026-12-10)
+- Install and update build the base's products page (`wiki/products.md`) after they write the install record
+  (`.mothership.json`). Before, the page was built during the steps (by the watch) from the previous record, so it
+  showed the old release until the next daily run; a fresh install had no products page at all.
+- The uninstall treats `wiki/products.md` and `wiki/server.md` (Skeleton Base 1.7.7+ generated pages) as product files,
+  like the other generated pages (before, its safety net put them back from the archive).
+- Vendors Frugal-Bridge 2.66 (e25afb0): its install records its own `release` in the base's `.kits.json` entry, so
+  the products page reads Frugal-Bridge's release from Frugal-Bridge itself (The Mothership's record is the fallback);
+  its real-Hermes plugin test follows Hermes's move of the delegation code to `agent/subagents/`.
+
 ## v1.2.36 (2026-12-09)
 - Vendors Skeleton Base 1.8.16: `connect` links the base's skills into Claude Code's own skills folder
   (`~/.claude/skills`), so a new Claude Code setup sees them (before, Claude Code got none); the products page shows

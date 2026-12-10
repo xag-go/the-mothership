@@ -874,3 +874,22 @@ def test_codex_skills_once_when_agents_skills_serves_them(tmp_path, monkeypatch)
     assert S.main(["setup.py", "uninstall", "--global"]) == 0
     assert all(os.path.islink(shared / sk) for sk in skills)               # the base's links stay
     assert edited.read_text() == "my own edit\n"
+
+
+def test_kits_entry_records_the_release(tmp_path):
+    """2.66: the folder's .kits.json entry holds this Frugal-Bridge release (the base's products page reads it there;
+    before, only The Mothership's install record had it). "version" stays the rules-block format."""
+    inst(tmp_path)
+    me = json.loads((tmp_path / ".kits.json").read_text())["kits"]["frugal-bridge"]
+    assert me["release"] == S.RELEASE and me["version"] == S.VERSION
+
+
+def test_resync_refreshes_the_recorded_release(tmp_path):
+    """The user-level install re-syncs a base's own install (its rules block): the release it records follows."""
+    b, _ = _base(tmp_path)
+    inst(b)
+    k = json.loads((b / ".kits.json").read_text())
+    k["kits"]["frugal-bridge"]["release"] = "2.0"
+    (b / ".kits.json").write_text(json.dumps(k, indent=2) + "\n")
+    S.Setup(str(b)).resync()
+    assert json.loads((b / ".kits.json").read_text())["kits"]["frugal-bridge"]["release"] == S.RELEASE

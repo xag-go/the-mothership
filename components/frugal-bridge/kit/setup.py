@@ -38,7 +38,7 @@ ROOT = os.path.dirname(KIT)
 sys.path.insert(0, KIT)
 import hosts as HOSTS  # noqa: E402  (kit/hosts.py: the table of agent tools)
 VERSION = "6"          # rules-block marker (changes only when the block format changes)
-RELEASE = "2.65"       # the Frugal-Bridge release: what install --global and the base compare
+RELEASE = "2.66"       # the Frugal-Bridge release: what install --global and the base compare
 START, END = "<!-- frugal-bridge:start v{v} -->", "<!-- frugal-bridge:end -->"
 START_RE = re.compile(r"<!-- frugal-bridge:start v[^>]*-->")
 BASE_END = "<!-- base-folder:end -->"
@@ -448,6 +448,7 @@ class Setup:
         if "claude-code" in (me.get("adapters") or []):
             self.claude_hooks(created)
         self.record_rules(me, mode, rsha)
+        me["release"] = RELEASE                      # 2.66: the release that wrote this rules block (products page)
         me["placement"], me["created"] = self._modes, sorted(created)
         self.save_kits(k)
         return self.log
@@ -527,7 +528,7 @@ class Setup:
             h = self.block_sha_of(self.p(rel))
             if h and h not in bs.setdefault(rel, []):
                 bs[rel].append(h)
-        entry = {"version": VERSION, "installed": prev.get("installed") or dt.date.today().isoformat(),
+        entry = {"version": VERSION, "release": RELEASE, "installed": prev.get("installed") or dt.date.today().isoformat(),
                  "adapters": sorted(adapters), "created": sorted(created), "template_hashes": hashes,
                  "placement": self._modes, "block_sha": {k_: v for k_, v in bs.items() if v},
                  "written": {**(prev.get("written") or {}), **(getattr(self, "written", None) or {})}}
