@@ -55,7 +55,8 @@ Daily use (run inside a base, or pass --root DIR)
   check                        AGENTS.md size, pointer files, settings, registry
   check-public --words FILE [DIR]
                                before a public push: fail on secrets, emails, phone numbers and any
-                               word listed in FILE (file contents, paths and git history)
+                               word listed in FILE (file contents, paths and git history); an old
+                               commit's history hit is allowed only by its line in .check-public-allow
 
 Your tools' own memories (default base: the base holding this brain.py; paths come from $HOME)
   collect [--base DIR] [--only SRC,...] [--baseline] [--since ISO] [--quiet]
@@ -224,7 +225,7 @@ import time
 import urllib.parse
 
 VERSION = "3"
-RELEASE = "1.8.16"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.17"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -9902,6 +9903,27 @@ def word_rx(w):
     return re.compile(r"(?i)(?<![A-Za-z0-9])" + re.escape(w).replace(r"\ ", r"[\s_\-]+") + r"(?![A-Za-z0-9])")
 
 
+CHECK_PUBLIC_ALLOW = ".check-public-allow"
+
+
+def read_check_public_allow(target):
+    """The repo's allowances for old history hits: lines '<40-hex commit> <sha256 of the exact hit line>', '#' starts
+    a note. Hashes, not the hit text: the file is public and scanned like any other. A bad line is itself a hit."""
+    allow, bad = {}, []
+    f = pathlib.Path(target) / CHECK_PUBLIC_ALLOW
+    if not f.is_file():
+        return allow, bad
+    for i, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        parts = line.split("#", 1)[0].split()
+        if not parts:
+            continue
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{40}", parts[0]) or not re.fullmatch(r"[0-9a-f]{64}", parts[1]):
+            bad.append(f"{CHECK_PUBLIC_ALLOW} line {i}: not '<40-hex commit> <sha256 of the hit line>'")
+        else:
+            allow[(parts[0], parts[1])] = False
+    return allow, bad
+
+
 def check_public(target, words_file):
     target = pathlib.Path(target).resolve()
     words = []
@@ -9941,17 +9963,39 @@ def check_public(target, words_file):
             if b"\0" in data[:4096]:
                 continue
             hits += scan_text(r, data.decode("utf-8", errors="replace"), words)
+    hints = []
     if (target / ".git").exists():
+        allow, bad = read_check_public_allow(target)
+        hits += bad
         try:
             log = subprocess.run(["git", "-C", str(target), "log", "--all", "-p", "--no-color",
-                                  "--format=commit %H%nauthor %an <%ae>%ncommitter %cn <%ce>%n%B"],
+                                  "--format=%x00%H%nauthor %an <%ae>%ncommitter %cn <%ce>%n%B"],
                                  capture_output=True, text=True, errors="replace", check=True).stdout
-            names = subprocess.run(["git", "-C", str(target), "log", "--all", "--name-only", "--format="],
-                                   capture_output=True, text=True, check=True).stdout
-            hits += scan_text("git history", log, words)
-            hits += scan_text("git history paths", names, words)
+            names = subprocess.run(["git", "-C", str(target), "log", "--all", "--name-only", "--format=%x00%H"],
+                                   capture_output=True, text=True, errors="replace", check=True).stdout
         except (OSError, subprocess.CalledProcessError) as e:
             hits.append(f"git history: could not read ({e})")
+            log = names = ""
+        found, allowed = {}, 0                 # hit -> [(commit, sha256 of the hit)], in log order
+        for label, text in (("git history", log), ("git history paths", names)):
+            for chunk in text.split("\0")[1:]:        # one chunk per commit: an allowance covers only its own commit
+                commit, _, body = chunk.partition("\n")
+                for h in scan_text(label, body, words):
+                    key = (commit.strip(), sha(h))
+                    if key in allow:
+                        allow[key] = True
+                        allowed += 1
+                    else:
+                        found.setdefault(h, []).append(key)
+        for h, keys in found.items():
+            more = f", +{len(keys) - 1} more" if len(keys) > 1 else ""
+            hits.append(f"{h} (commit {keys[0][0][:12]}{more})")
+            hints += [f"{c} {d}" for c, d in keys]
+        if allowed:
+            print(f"check-public: {allowed} old history hit(s) allowed by {CHECK_PUBLIC_ALLOW}", file=sys.stderr)
+        for (c, d), used in allow.items():
+            if not used:
+                print(f"check-public: {CHECK_PUBLIC_ALLOW}: {c[:12]} {d[:12]}... matches no hit now", file=sys.stderr)
     seen = []
     for h in hits:
         if h not in seen:
@@ -9960,6 +10004,10 @@ def check_public(target, words_file):
         print(h)
     print(f"check-public: {n} files, {len(words)} blocked word(s): {'FAIL' if seen else 'PASS'} ({len(seen)} hit(s))",
           file=sys.stderr)
+    if hints:
+        print(f"check-public: a history hit you keep on purpose (the commit is public, no history rewrite) can be "
+              f"allowed for that one commit only: add its line below to {CHECK_PUBLIC_ALLOW} (files are never "
+              f"allowed):\n" + "\n".join("  " + x for x in hints), file=sys.stderr)
     return 1 if seen else 0
 
 

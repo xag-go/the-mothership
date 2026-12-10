@@ -2,6 +2,14 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.17 - 2026-12-10
+
+- `check-public` can allow an old commit's history hit without a history rewrite. It now scans the history one commit
+  at a time and names the commit of each hit. A repo-local `.check-public-allow` holds lines `<40-hex commit> <sha256
+  of the exact hit line>` (hashes, so the file itself stays clean; `#` starts a note). check-public prints that line
+  for each history hit. An allowance covers only that hit in that one commit: the same text in a new commit, any
+  other hit, and anything in the files still fail. A line in another shape fails too; an unused line is reported.
+
 ## v1.8.16 - 2026-12-09
 
 - `connect` gives Claude Code the base's skills. Claude Code reads skills only from `~/.claude/skills`

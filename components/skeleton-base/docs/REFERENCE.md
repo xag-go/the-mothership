@@ -661,5 +661,8 @@ sources, cards and edited files are left alone. See `CHANGELOG.md`.
 Your filled base is private. If you fork this skeleton publicly, run
 `python3 tools/brain.py check-public --words my-blocked-words.txt` first (keep that list outside the repo): it
 fails on keys, emails, phone numbers and any word in the list, in file contents, paths and git history.
+A hit in an old commit you keep public (no history rewrite) can be allowed for that commit only: check-public
+prints a `<commit> <sha256 of the hit>` line for each history hit; put it in `.check-public-allow` at the repo root
+(`#` starts a note). The same hit in another commit, any other hit, and every file in the tree still fail.
 
 See `SECURITY.md`. License: MIT.

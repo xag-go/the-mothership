@@ -9,6 +9,10 @@
 - Vendors Frugal-Bridge 2.66 (e25afb0): its install records its own `release` in the base's `.kits.json` entry, so
   the products page reads Frugal-Bridge's release from Frugal-Bridge itself (The Mothership's record is the fallback);
   its real-Hermes plugin test follows Hermes's move of the delegation code to `agent/subagents/`.
+- Vendors Skeleton Base 1.8.17 (e95146d): `check-public` can allow one old commit's history hit through a repo-local
+  `.check-public-allow` (`<commit> <sha256 of the hit line>`; the same hit in another commit and any file still fail).
+  This repo's `.check-public-allow` allows the co-author trailer email in d845cf2 (1.2.34), which is already public;
+  no history rewrite (owner decision 2026-12-10).
 
 ## v1.2.36 (2026-12-09)
 - Vendors Skeleton Base 1.8.16: `connect` links the base's skills into Claude Code's own skills folder

@@ -804,6 +804,74 @@ class CheckPublicTests(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("git history: blocked word 'zebrafruit'", r.stdout)
 
+    def git_commit(self, msg, files=None):
+        g = ["git", "-C", str(self.repo)]
+        if not (self.repo / ".git").exists():
+            subprocess.run(g + ["init", "-q"], check=True)
+        for name, text in (files or {}).items():
+            self.write(self.repo, name, text)
+        subprocess.run(g + ["add", "-A"], check=True)
+        subprocess.run(g + ["-c", "user.name=T", "-c", "user.email=t@x.invalid", "commit", "--allow-empty", "-qm", msg], check=True)
+        return subprocess.run(g + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    def allow_lines(self, r):
+        """The '<commit> <sha256>' lines check-public offers to paste into .check-public-allow."""
+        return [x.strip() for x in r.stderr.splitlines() if re.fullmatch(r"\s+[0-9a-f]{40} [0-9a-f]{64}", x)]
+
+    def old_email_commit(self):
+        mail = "helper" + "@" + "corpmail.net"
+        self.git_commit("first\n\nCo-Authored-By: Helper <" + mail + ">")
+        return mail
+
+    def test_allow_file_lets_one_old_commit_hit_pass(self):
+        mail = self.old_email_commit()
+        r = self.cp()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"git history: email address '{mail}' (commit ", r.stdout)
+        lines = self.allow_lines(r)
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.git_commit("allow the old trailer", {".check-public-allow": f"# old trailer, kept\n{lines[0]}  # 1.0\n"})
+        r = self.cp()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 old history hit(s) allowed", r.stderr)
+
+    def test_allowed_text_in_a_new_commit_still_fails(self):
+        mail = self.old_email_commit()
+        line = self.allow_lines(self.cp())[0]
+        self.git_commit("allow", {".check-public-allow": line + "\n"})
+        self.git_commit("again\n\nCo-Authored-By: Helper <" + mail + ">")
+        r = self.cp()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.count(f"email address '{mail}'"), 1, r.stdout)
+        self.assertIn("1 old history hit(s) allowed", r.stderr)
+
+    def test_another_hit_in_the_allowed_commit_still_fails(self):
+        mail = "helper" + "@" + "corpmail.net"
+        self.git_commit("first for zebrafruit\n\nCo-Authored-By: Helper <" + mail + ">")
+        r = self.cp()
+        line = next(x for x in self.allow_lines(r))           # the email's line comes first (log order)
+        self.git_commit("allow", {".check-public-allow": line + "\n"})
+        r = self.cp()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("git history: blocked word 'zebrafruit'", r.stdout)
+        self.assertNotIn(f"email address '{mail}'", r.stdout)
+
+    def test_files_are_never_allowed(self):
+        mail = self.old_email_commit()
+        line = self.allow_lines(self.cp())[0]
+        self.git_commit("allow", {".check-public-allow": line + "\n"})
+        self.write(self.repo, "notes.md", f"write to {mail}\n")
+        r = self.cp()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"notes.md: email address '{mail}'", r.stdout)
+
+    def test_a_bad_allow_line_fails(self):
+        self.git_commit("clean")
+        self.git_commit("allow", {".check-public-allow": "d845cf2 email address\n"})
+        r = self.cp()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(".check-public-allow line 1: not '<40-hex commit> <sha256 of the hit line>'", r.stdout)
+
 
 @unittest.skipUnless(HAVE_FRUGAL, f"Frugal-Bridge not found at {FRUGAL_SRC} (set FRUGAL_BRIDGE_SRC)")
 class FrugalCoexistenceTests(Base):
@@ -7116,7 +7184,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.16")
+        self.assertEqual(B.RELEASE, "1.8.17")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -7150,6 +7218,18 @@ class Release177Tests(unittest.TestCase):
         self.w(".mothership.json", json.dumps({"mothership": "9.9.1", "components": {
             "skeleton-base": {"commit": head, "version": B.RELEASE},
             "frugal-bridge": {"commit": "unversioned-local-copy", "version": "6", "release": "2.65"}}}))
+        self.assertTrue(B.products_page(self.base))
+        page = (self.base / "wiki" / "products.md").read_text()
+        self.assertIn("| frugal-bridge | 2.65 | `unversioned-local-copy` |", page)
+        # a kit's own release in .kits.json (Frugal-Bridge 2.66 writes it) wins; the installer's record is the fallback
+        k = json.loads((self.base / ".kits.json").read_text())
+        k.setdefault("kits", {})["frugal-bridge"] = {"version": "6", "release": "2.66", "installed": "2026-12-10"}
+        self.w(".kits.json", json.dumps(k, indent=2) + "\n")
+        self.assertTrue(B.products_page(self.base))
+        self.assertIn("| frugal-bridge | 2.66 | `unversioned-local-copy` | 2026-12-10 |",
+                      (self.base / "wiki" / "products.md").read_text())
+        del k["kits"]["frugal-bridge"]["release"]
+        self.w(".kits.json", json.dumps(k, indent=2) + "\n")
         self.assertTrue(B.products_page(self.base))
         page = (self.base / "wiki" / "products.md").read_text()
         self.assertIn("| frugal-bridge | 2.65 | `unversioned-local-copy` |", page)
@@ -8553,7 +8633,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.16")
+        self.assertEqual(B.RELEASE, "1.8.17")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8721,7 +8801,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.16")
+        self.assertEqual(B.RELEASE, "1.8.17")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
