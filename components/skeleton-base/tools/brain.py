@@ -225,7 +225,7 @@ import time
 import urllib.parse
 
 VERSION = "3"
-RELEASE = "1.8.17"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.18"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -9109,6 +9109,12 @@ def watch_once(base, commit=True, connect=True):
             out["revault"] = "; ".join(rv)
     except (SystemExit, Exception) as e:
         out["error"] = f"revault: {e}"
+    try:                                                  # a tool wrote a NEW secret file (e.g. Hermes' .env.bak-*)
+        vn = vault_new(base)                              # into its engine folder: into the vault, a link in its place
+        if vn:
+            out["vault"] = "; ".join(vn)
+    except (SystemExit, Exception) as e:
+        out["error"] = f"vault: {e}"
     try:                                                  # sync all: scan new files for secrets (at most every 10 min)
         if engine_shares(base).get(SYNC_ALL) is not None:
             st = json.loads(read(base / SYNC_SCAN_STATE) or "{}")
@@ -11513,33 +11519,87 @@ def vault_add(base, path, undo=False, dry=False):
     return log or [f"{rel}: {'not in the vault' if undo else 'nothing to do'}"]
 
 
-def vault_rows(base):
-    """[(level, text)] for doctor: real secret files under engines/ and data/, broken links, the count."""
-    base, rows = pathlib.Path(base).resolve(), []
-    entries = vault_entries(base)
+def vault_mirror(base, name, regs=None):
+    """engines/NAME is a mirror (engines.json mode "mirror", or a MIRROR file): a copy without secrets, not ours."""
+    regs = reg_load(base, ENGINES_REG).get("engines", {}) if regs is None else regs
+    e = regs.get(name, {}) if isinstance(regs, dict) else {}
+    return isinstance(e, dict) and e.get("mode") == "mirror" or os.path.lexists(pathlib.Path(base) / "engines" / name
+                                                                                / "MIRROR")
+
+
+def vault_found(base):
+    """[(top, path)]: every real secret file under engines/ and data/ that belongs in the vault (mirrors left out).
+    ONE rule for doctor (an ERROR each) and watch (vaults the new ones in an engine's folder): they never disagree."""
+    base, out = pathlib.Path(base).resolve(), []
+    regs = reg_load(base, ENGINES_REG).get("engines", {})
     for top in VAULT_SCAN:
         d = base / top
-        found = []
         for c in sorted(d.iterdir()) if d.is_dir() and not d.is_symlink() else []:
             if c.is_symlink():
                 continue
             if c.is_dir() and c.name not in VAULT_SKIP_DIRS:
-                found += vault_secrets(c)
+                if top == "engines" and vault_mirror(base, c.name, regs):
+                    continue                          # a mirror copies no secrets; not ours to vault
+                out += [(top, p) for p in vault_secrets(c)]
             elif c.is_file() and vault_secret_name(c.name):
-                found.append(c)
-        for p in found:
-            rel = p.relative_to(base).as_posix()
-            parts = rel.split("/")
-            reg = reg_load(base, ENGINES_REG).get("engines", {}).get(parts[1], {}) if top == "engines" else {}
-            if isinstance(reg, dict) and reg.get("mode") == "mirror":
-                continue                              # a mirror copies no secrets; not ours to vault
-            fix = f"brain.py engine vault {parts[1]}" if top == "engines" and len(parts) > 2 else \
-                f"brain.py vault add {rel}"
-            again = ""
-            if any("/".join(parts[:i]) in entries for i in range(len(parts), 1, -1)):     # it, or its vaulted folder
-                again = " (the tool replaced its link: re-vault it; watch does it on its next pass)"
-                fix = f"brain.py engine revault {parts[1]}" if top == "engines" else "brain.py engine revault --all"
-            rows.append(("ERROR", f"secret file in the base, not in the vault: {rel}{again} -> {fix}"))
+                out.append((top, c))
+    return out
+
+
+def vault_in_reg(parts, entries):
+    """The path PARTS (or a folder above it) is in the vault registry: the tool replaced its link (revault's job)."""
+    return any("/".join(parts[:i]) in entries for i in range(len(parts), 1, -1))
+
+
+VAULT_NEW_AGE = 5.0        # watch: a new secret file must be this many seconds old (the tool finished writing it)
+
+
+def vault_new(base, dry=False, age=VAULT_NEW_AGE):
+    """watch: vault each NEW real secret file in an engine's folder (the files doctor calls an ERROR, see
+    vault_found), one file at a time: copied into the vault, then a link put in its place in one rename (the path is
+    never missing). Mirrors, links, files the registry knows (revault does those) and files younger than AGE seconds
+    (still being written) are left; exact git and Syncthing deny lines are written like `engine vault`. Log lines
+    name paths only, never contents: one line per file."""
+    base = pathlib.Path(base).resolve()
+    entries, log, root = vault_entries(base), [], None
+    for top, p in vault_found(base):
+        parts = p.relative_to(base).as_posix().split("/")
+        if top != "engines" or len(parts) < 3 or vault_in_reg(parts, entries):
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or time.time() - st.st_mtime < age:
+            continue                                  # a link now, or still being written: the next pass
+        if not in_dir(pathlib.Path(os.path.realpath(p)), base):
+            continue                                  # never follow a link out of the base
+        root = root or vault_root(base)
+        try:
+            lg = vault_files(base, [(p, "/".join(parts[2:]))], parts[1], root, dry=dry,
+                             what=f"engines/{parts[1]}")
+        except (SystemExit, OSError) as e:
+            log.append(f"skipped {'/'.join(parts)}: {e} (tried again on the next pass)")
+            continue
+        log += [x + (" (new file, by watch)" if x.startswith(("vaulted:", "would vault:")) else "")
+                for x in lg if not x.startswith(("warning:", "updated "))]
+    return log
+
+
+def vault_rows(base):
+    """[(level, text)] for doctor: real secret files under engines/ and data/, broken links, the count."""
+    base, rows = pathlib.Path(base).resolve(), []
+    entries = vault_entries(base)
+    for top, p in vault_found(base):
+        rel = p.relative_to(base).as_posix()
+        parts = rel.split("/")
+        fix = f"brain.py engine vault {parts[1]}" if top == "engines" and len(parts) > 2 else \
+            f"brain.py vault add {rel}"
+        again = ""
+        if vault_in_reg(parts, entries):                                              # it, or its vaulted folder
+            again = " (the tool replaced its link: re-vault it; watch does it on its next pass)"
+            fix = f"brain.py engine revault {parts[1]}" if top == "engines" else "brain.py engine revault --all"
+        rows.append(("ERROR", f"secret file in the base, not in the vault: {rel}{again} -> {fix}"))
     ok = 0
     for rel, e in sorted(entries.items()):
         p, v = base / rel, e.get("vault", "")

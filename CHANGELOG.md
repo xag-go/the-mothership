@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.38 (2026-12-10)
+- Vendors Skeleton Base 1.8.18 (d81ecfe): `watch` vaults a new secret file in a tool's folder (such as Hermes'
+  `.env.bak-<time>`, written on each update) on its next pass, with no human step. It uses the same rule as `doctor`,
+  moves one file at a time with a link left in its place (the path is never missing), writes the exact git and
+  Syncthing deny lines, and logs one line per file. Mirror folders, links and files still being written are left.
+
 ## v1.2.37 (2026-12-10)
 - Install and update build the base's products page (`wiki/products.md`) after they write the install record
   (`.mothership.json`). Before, the page was built during the steps (by the watch) from the previous record, so it

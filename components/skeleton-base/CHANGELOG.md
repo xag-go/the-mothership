@@ -2,6 +2,18 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.18 - 2026-12-10
+
+- `watch` vaults a NEW secret file in a tool's folder, with no human step. Before, it only put back a vault link the
+  tool had replaced (`revault`); a new file such as Hermes' `.env.bak-<time>`, written on each update, stayed in the
+  base until someone ran `doctor` and `engine vault`. Each pass now vaults every real secret file in a non-mirror
+  `engines/<tool>/` folder that `doctor` would call an ERROR: doctor and watch share one finder (`vault_found`), so
+  they never disagree. One file at a time: copied into the vault, then a link put in its place in one rename (the
+  path is never missing); the exact git and Syncthing deny lines are written like `engine vault`; one log line per
+  file (`vaulted: ... (new file, by watch)`, paths only). Mirror folders (engines.json `mirror` or a `MIRROR` file),
+  links, files the vault registry already knows (`revault`'s job) and files written in the last 5 seconds are left.
+  A secret in `data/` stays `vault add`'s. `doctor` now also leaves out a folder with a `MIRROR` file.
+
 ## v1.8.17 - 2026-12-10
 
 - `check-public` can allow an old commit's history hit without a history rewrite. It now scans the history one commit

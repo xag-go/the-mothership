@@ -5119,6 +5119,96 @@ class VaultTests(ToolHome):
         r = self.ok_env("watch", "--once", "--no-commit", "--no-connect", "--base", str(self.base))
         self.assertNotIn("revault", json.loads(r.stdout.strip().splitlines()[-1]))      # nothing to do: no line
 
+    def old(self, rel, text):
+        p = self.write(self.base, rel, text)
+        p.chmod(0o600)
+        os.utime(p, (time.time() - 60, time.time() - 60))      # written a minute ago: the tool is done with it
+        return p
+
+    def test_watch_pass_vaults_a_new_secret_file(self):
+        """Hermes writes .env.bak-<time> into its folder on an update: watch vaults it, no human step (1.8.18)."""
+        self.ok_env("engine", "vault", "w", "--base", str(self.base))
+        bak = self.old("engines/w/.env.bak-20261210T075844Z", "SECRET-VALUE bak\n")
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertIn("not in the vault: engines/w/.env.bak-20261210T075844Z -> brain.py engine vault w", r.stdout)
+        r = self.ok_env("watch", "--once", "--no-commit", "--no-connect", "--base", str(self.base))
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertIn("vaulted: engines/w/.env.bak-20261210T075844Z -> ", out.get("vault", ""))
+        self.assertIn("(new file, by watch)", out["vault"])
+        self.assertNotIn("SECRET-VALUE", r.stdout + r.stderr)
+        v = self.vault / "w/.env.bak-20261210T075844Z"
+        self.assertTrue(bak.is_symlink())
+        self.assertEqual(os.readlink(bak), str(v))
+        self.assertEqual(v.read_text(), "SECRET-VALUE bak\n")
+        self.assertEqual(stat_mode(v), 0o600)
+        self.assertTrue(self.ignored("engines/w/.env.bak-20261210T075844Z"))           # exact git deny line
+        self.assertIn("/" + B._st_escape("engines/w/.env.bak-20261210T075844Z"),
+                      (self.base / ".stignore").read_text())                           # exact Syncthing deny line
+        self.assertIn("engines/w/.env.bak-20261210T075844Z",
+                      B.vault_entries(self.base))
+        self.assertFalse([n for n in os.listdir(self.base / "engines/w") if ".vault-" in n])
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertNotIn("not in the vault", r.stdout)
+        r = self.ok_env("watch", "--once", "--no-commit", "--no-connect", "--base", str(self.base))
+        self.assertNotIn("vault", json.loads(r.stdout.strip().splitlines()[-1]))      # nothing new: no line
+
+    def test_watch_vaults_new_secrets_even_before_any_engine_vault(self):
+        for f in self.SECRETS + self.KEEP:
+            os.utime(self.base / f, (time.time() - 60, time.time() - 60))
+        r = self.ok_env("watch", "--once", "--no-commit", "--no-connect", "--base", str(self.base))
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        for f in self.SECRETS:                                 # one line per file, each file alone
+            self.assertIn(f"vaulted: {f} -> ", out.get("vault", ""))
+            self.assertTrue((self.base / f).is_symlink(), f)
+            self.assertEqual((self.base / f).read_text(), f"SECRET-VALUE {f}\n")
+        self.assertEqual(out["vault"].count("vaulted: "), len(self.SECRETS))
+        for f in self.KEEP:                                    # a non-secret file stays as it is
+            self.assertFalse((self.base / f).is_symlink(), f)
+            self.assertEqual((self.base / f).read_text(), f"SECRET-VALUE {f}\n")
+        self.assertNotIn("not in the vault", self.hb("doctor", "--base", str(self.base)).stdout)
+
+    def test_vault_new_leaves_mirrors_links_young_and_plain_files(self):
+        self.ok_env("engine", "vault", "w", "--base", str(self.base))
+        reg = B.reg_load(self.base, B.ENGINES_REG)
+        reg.setdefault("engines", {})["m"] = {"mode": "mirror"}
+        B.reg_save(self.base, B.ENGINES_REG, reg)
+        mir = self.old("engines/m/.env.bak-1", "SECRET-VALUE m\n")                # a mirror: never ours
+        mfile = self.old("engines/n/.env.bak-1", "SECRET-VALUE n\n")              # MIRROR file: a mirror too
+        self.write(self.base, "engines/n/MIRROR", "copy of ~/.n\n")
+        outside = self.tmp / "elsewhere.env"
+        outside.write_text("SECRET-VALUE o\n")
+        lnk = self.base / "engines/w/.env.bak-link"                               # already a link: left alone
+        os.symlink(str(outside), lnk)
+        young = self.write(self.base, "engines/w/.env.bak-young", "SECRET-VALUE y\n")   # still being written
+        plain = self.old("engines/w/notes.txt", "SECRET-VALUE plain\n")                # not a secret name
+        before_base, before_vault = tree(self.base), tree(self.vault)
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home)}))   # the test's own vault
+        self.assertEqual(B.vault_new(self.base), [])
+        self.assertEqual(tree(self.base), before_base)
+        self.assertEqual(tree(self.vault), before_vault)
+        for p in (mir, mfile, young, plain):
+            self.assertFalse(p.is_symlink(), p)
+        self.assertEqual(os.readlink(lnk), str(outside))
+        self.assertEqual(outside.read_text(), "SECRET-VALUE o\n")
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertNotIn("engines/m/", r.stdout)                                  # the same rule: doctor agrees
+        self.assertNotIn("engines/n/", r.stdout)
+        self.assertIn("not in the vault: engines/w/.env.bak-young", r.stdout)
+        log = B.vault_new(self.base, age=0)                                       # the next pass takes it
+        self.assertEqual(log, [f"vaulted: engines/w/.env.bak-young -> {self.vault / 'w/.env.bak-young'} "
+                               "(new file, by watch)"])
+        self.assertTrue(young.is_symlink())
+
+    def test_vault_new_and_doctor_use_one_rule(self):
+        self.old("engines/w/.env.bak-x", "SECRET-VALUE x\n")
+        self.old("data/app/x.token", "SECRET-VALUE t\n")
+        found = {p.relative_to(self.base).as_posix() for top, p in B.vault_found(self.base) if top == "engines"}
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home)}))
+        dry = B.vault_new(self.base, dry=True, age=0)
+        self.assertEqual({x.split("would vault: ")[1].split(" -> ")[0].split("/ (")[0] for x in dry}, found)
+        self.assertFalse(any("data/app" in x for x in dry))   # data/ is `vault add`'s: watch leaves it to the owner
+        self.assertFalse((self.base / "engines/w/.env.bak-x").is_symlink())
+
     def test_engine_vault_takes_the_tool_id(self):
         self.write(self.base, "engines/claude/.credentials.json", "SECRET-VALUE c\n")
         r = self.ok_env("engine", "vault", "claude-code", "--dry-run", "--base", str(self.base))
@@ -7184,7 +7274,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.17")
+        self.assertEqual(B.RELEASE, "1.8.18")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8633,7 +8723,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.17")
+        self.assertEqual(B.RELEASE, "1.8.18")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8801,7 +8891,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.17")
+        self.assertEqual(B.RELEASE, "1.8.18")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):

@@ -516,6 +516,10 @@ engines.json  projects.json                 what is where (tracked)
   A tool that rewrites its login (write a temp file, rename it over the link) puts a real file back in the base:
   `brain.py engine revault [NAME|--all]` moves the new bytes into the vault and puts the link back (the path is never
   missing), and `watch` does it on every pass. NAME is the folder (`claude`) or the tool id (`claude-code`).
+  A NEW secret file a tool writes into its folder (Hermes' `.env.bak-<time>` on an update) is vaulted by `watch` on
+  its next pass too (at most 10 minutes later), with the same rule `doctor` uses: one file at a time, a link in its
+  place, exact git and Syncthing deny lines, one log line per file. Mirrors, links and files written in the last few
+  seconds are left; a secret file in `data/` stays `vault add`'s (doctor names it).
 - **Tools without such a setting** (Gemini CLI, Qwen, Kilo, Goose, Cursor, desktop apps, ...): `engine mirror TOOL`
   keeps a read-only copy of their rules, agents, skills, memories and hooks in `engines/<tool>/` (a `MIRROR` file
   says so; keys, logins and sessions are never copied; text that looks like a key is left out and listed in
