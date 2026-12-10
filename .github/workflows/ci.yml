@@ -1,0 +1,25 @@
+# Tests on every pull request and on main. "tests" is a required check: main only takes PRs with it green.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the tests
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          python -m unittest -q
