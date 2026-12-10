@@ -1,4 +1,6 @@
-# Tests on every pull request and on main. "tests" is a required check: main only takes PRs with it green.
+# Tests on every pull request and on main. Main has no GitHub protection (owner 2026-12-11): it lands by `land push`,
+# which runs the full public check first. CI tests the branch commit itself, not GitHub's merge commit (its author
+# would fail the history test).
 name: ci
 on:
   pull_request:
@@ -10,11 +12,16 @@ jobs:
   tests:
     name: tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45   # the full suite takes ~25 min on a GitHub runner
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Keep only the commit under test (the history test reads every ref)
+        run: |
+          git for-each-ref --format='%(refname)' refs/remotes refs/tags | xargs -r -n1 git update-ref -d
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"   # the Python of the server the products run on
