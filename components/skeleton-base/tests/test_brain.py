@@ -7274,7 +7274,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.18")
+        self.assertEqual(B.RELEASE, "1.8.19")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -7887,6 +7887,17 @@ class PinSurvivesTests(ToolHome):
                 env={"HOME": str(self.home), "PATH": self.path()})
         self.assertNotEqual(r.returncode, 0)
         self.assertGuards()
+
+    def test_doctor_survives_a_home_link_into_a_folder_it_may_not_read(self):
+        locked = self.home / "locked-dir"
+        locked.mkdir()
+        (self.home / "link-in").symlink_to(locked / "inner")
+        locked.chmod(0)
+        try:
+            r = self.hb("doctor", "--base", str(self.base), env={"CLAUDE_CONFIG_DIR": str(self.cl)})
+        finally:
+            locked.chmod(0o755)
+        self.assertNotIn("Traceback", r.stderr)
 
     def test_runtime_folder_is_not_a_vault_candidate(self):
         self.write(self.cl, "remote/run/abc123/daemon.token", "not-a-real-token\n")
@@ -8723,7 +8734,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.18")
+        self.assertEqual(B.RELEASE, "1.8.19")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8891,7 +8902,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.18")
+        self.assertEqual(B.RELEASE, "1.8.19")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
