@@ -228,23 +228,36 @@ import urllib.parse
 if sys.version_info < (3, 14):
     # Python 3.14 made Path.exists()/is_dir()/is_file()/is_symlink() return False on ANY OSError. This tool is written
     # for that; on 3.12/3.13 a path under a folder we may not read (a pinned guard, mode 000) raised PermissionError
-    # and stopped doctor. Same behaviour on every Python we support:
+    # and stopped doctor. Same behaviour on every Python we support, with brain.py's OWN Path class: `pathlib` below
+    # is a local copy of the module whose Path answers False on OSError. The real pathlib.Path of the program that
+    # imports brain (tests, the Mothership, any tool) is never changed. Paths made from ours (/, parent, iterdir,
+    # glob) keep our class; they compare and hash like any Path.
+    import types as _types
+
     def _quiet(method):
         def f(self, *a, **k):
             try:
                 return method(self, *a, **k)
             except OSError:
                 return False
-        f.__name__, f.__doc__ = method.__name__, method.__doc__
+        f.__name__, f.__qualname__, f.__doc__ = method.__name__, method.__qualname__, method.__doc__
         return f
 
-    for _n in ("exists", "is_dir", "is_file", "is_symlink", "is_mount", "is_socket", "is_fifo", "is_block_device",
-               "is_char_device"):
-        setattr(pathlib.Path, _n, _quiet(getattr(pathlib.Path, _n)))
-    del _n
+    _std_path = type(pathlib.Path())                # PosixPath (WindowsPath on Windows); repr stays as before
+    _QuietPath = type(_std_path.__name__, (_std_path,), {
+        **{_n: _quiet(getattr(pathlib.Path, _n))
+           for _n in ("exists", "is_dir", "is_file", "is_symlink", "is_mount", "is_socket", "is_fifo",
+                      "is_block_device", "is_char_device")},
+        # pickled (or copied) it becomes a standard Path: it loads on any Python, with or without brain imported
+        "__reduce__": lambda self: (_std_path, (str(self),))})
+    _local_pathlib = _types.ModuleType("pathlib", pathlib.__doc__)
+    _local_pathlib.__dict__.update({k: v for k, v in vars(pathlib).items() if not k.startswith("__")})
+    _local_pathlib.Path = _QuietPath
+    pathlib = _local_pathlib
+    del _local_pathlib
 
 VERSION = "3"
-RELEASE = "1.8.20"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.21"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"

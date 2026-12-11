@@ -2,6 +2,15 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.21 - 2026-12-11
+
+- The Python 3.12/3.13 fix of 1.8.19 is now local to `brain.py`. Before, importing `brain.py` changed
+  `pathlib.Path.exists()`, `is_dir()`, `is_file()` and the other `is_*` checks for the WHOLE program (every test and
+  tool that imported it). Now `brain.py` uses its own Path class: its paths answer False under a folder it may not
+  read (as Python 3.14 does), and everyone else's `pathlib.Path` stays as Python made it.
+- New tests: importing `brain.py` leaves `pathlib.Path` unchanged; brain's own paths answer False under a mode-000
+  folder. CI runs them on Python 3.12 and 3.14.
+
 ## v1.8.20 - 2026-12-11
 
 - `lint` skips a superseded or archived page in its two page checks. A page whose frontmatter `status` is

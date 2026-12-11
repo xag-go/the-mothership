@@ -7300,7 +7300,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.20")
+        self.assertEqual(B.RELEASE, "1.8.21")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8760,7 +8760,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.20")
+        self.assertEqual(B.RELEASE, "1.8.21")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8960,7 +8960,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.20")
+        self.assertEqual(B.RELEASE, "1.8.21")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
@@ -10996,3 +10996,49 @@ class LeakGuardTests(unittest.TestCase):
         self.assertTrue(any(g.endswith("base-x/SKILL.md") for g in got), got)
         self.assertTrue(any(g.endswith("/base-x") for g in got), got)
         self.assertFalse(any("fine" in g for g in got), got)
+
+
+# ---------------------------------------------------------------- v1.8.21: quiet paths are brain.py's own, not global
+class QuietPathsAreLocal(unittest.TestCase):
+    """Python < 3.14 raised PermissionError from Path.exists()/is_dir()/... under a folder we may not read (3.14 says
+    False). brain.py gets the 3.14 answer on every Python with its OWN Path class: importing it must not change the
+    pathlib.Path of the program that imports it (tests, the Mothership, any tool)."""
+
+    def test_import_leaves_the_global_pathlib_alone(self):
+        code = ("import pathlib, sys; names = ('exists', 'is_dir', 'is_file', 'is_symlink', 'is_mount', 'is_socket', "
+                "'is_fifo', 'is_block_device', 'is_char_device'); before = {n: getattr(pathlib.Path, n) for n in names}; "
+                "sys.path.insert(0, sys.argv[1]); import brain; "
+                "changed = [n for n in names if getattr(pathlib.Path, n) is not before[n]]; "
+                "print('changed:', ','.join(changed) or '-')")
+        r = subprocess.run([sys.executable, "-c", code, str(REPO / "tools")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "changed: -")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every folder")
+    def test_brain_paths_answer_false_under_an_unreadable_folder(self):
+        import copy
+        import pickle
+        t = pathlib.Path(tempfile.mkdtemp(prefix="skb-quiet-"))
+        self.addCleanup(force_rmtree, t)
+        locked = t / "locked"
+        (locked / "inner").mkdir(parents=True)
+        locked.chmod(0)
+        p = B.pathlib.Path(locked) / "inner" / "f"
+        for n in ("exists", "is_dir", "is_file", "is_symlink", "is_socket", "is_fifo", "is_block_device",
+                  "is_char_device"):
+            self.assertIs(getattr(p, n)(), False, n)
+        self.assertIs(p.parent.exists(), False)                      # derived paths keep the quiet class
+        self.assertEqual(B.pathlib.Path(t) / "x", pathlib.Path(t) / "x")   # still a normal path for == and dicts
+        self.assertIs(B.pathlib.PurePosixPath, pathlib.PurePosixPath)
+        q = B.pathlib.Path(t) / "x"
+        self.assertEqual(repr(q), repr(pathlib.Path(t) / "x"))
+        std = type(pathlib.Path())
+        rel = B.pathlib.Path("some", "where")                            # pickles as a standard Path: loads anywhere
+        self.assertNotIn(b"brain", pickle.dumps(rel))                    # (no module name in the bytes)
+        for x in (q, rel, B.SRC):
+            self.assertIs(type(pickle.loads(pickle.dumps(x))), std)
+            self.assertEqual(pickle.loads(pickle.dumps(x)), x)
+        self.assertEqual(pickle.loads(pickle.dumps(q)), q)
+        self.assertEqual(copy.deepcopy(q), q)
+        for p in (B.pathlib.Path.home(), B.pathlib.Path.cwd(), q.parent, q.with_name("y"), q.resolve()):
+            self.assertIs(type(p), type(q))
