@@ -257,7 +257,7 @@ if sys.version_info < (3, 14):
     del _local_pathlib
 
 VERSION = "3"
-RELEASE = "1.8.21"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.23"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -8375,13 +8375,20 @@ def backups_days(base):
 
 def backup_candidates(base, home, now, days):
     """[(path, folder)]: items older than DAYS in backups/ (base) and ~/skeleton-base-backups; the newest item of
-    each folder is never one of them (1.7.4)."""
+    each folder is never one of them (1.7.4). In .brain/backups only the connect-* folders count, and the newest
+    3 of them stay (1.8.22)."""
     out = []
-    for d in (pathlib.Path(base) / "backups", pathlib.Path(home) / BACKUPS_DIR):
+    b = pathlib.Path(base)
+    used = set(re.findall(r"\.brain/backups/(connect-[\w.-]+)", read(b / ".kits.json") or ""))   # disconnect needs these
+    for d, keep, only in ((b / "backups", 1, ""), (pathlib.Path(home) / BACKUPS_DIR, 1, ""),
+                          (b / ".brain" / "backups", 3, "connect-")):
         if not d.is_dir():
             continue
-        items = sorted(d.iterdir(), key=lambda x: x.lstat().st_mtime, reverse=True)
-        for e in items[1:]:
+        items = sorted((x for x in d.iterdir() if x.name.startswith(only)), key=lambda x: x.lstat().st_mtime,
+                       reverse=True)
+        for e in items[keep:]:
+            if only and e.name in used:
+                continue
             if now - e.lstat().st_mtime > days * 86400:
                 out.append((e, d))
     return out
@@ -9123,16 +9130,27 @@ def generated_state(base):
             for g in GENERATED_PAGES}
 
 
+STANDING_CONNECT = ("WARNING ", "Hermes reads the base's skills from its skills.external_dirs")
+
+
+def connect_news(log):
+    """The lines of an auto-connect run that report a change. Standing notices (a size WARNING, the Hermes skills
+    note) are printed again on every run: they are no news and no reason to build or commit (1.8.22)."""
+    return [l for l in log or [] if not str(l).startswith(STANDING_CONNECT)]
+
+
 def watch_once(base, commit=True, connect=True):
     """One pipeline run: auto-connect new tools, collect, then index + map + git commit if anything is new."""
     base = pathlib.Path(base).resolve()
     out = {"new": 0}
+    news = []
     gen_before = generated_state(base)
     if connect and is_connected(base):
         try:
             lg = autoconnect(base)
             if lg:
                 out["connect"] = lg
+            news = connect_news(lg)
         except (SystemExit, Exception) as e:              # never let auto-connect block the collect
             out["error"] = f"auto-connect: {e}"
     try:                                                  # tools without a dir setting: their copy in engines/
@@ -9197,17 +9215,17 @@ def watch_once(base, commit=True, connect=True):
                     out["filed"] = rep["filed"] + rep["unsorted"]
             except Exception as e:                        # filing never blocks the collect
                 out["error"] = f"file: {e}"
-        if new or out.get("connect") or touched:
+        if new or news or touched:
             with contextlib.redirect_stdout(io.StringIO()):
                 build_index(base, quiet=True)
                 build_map(base, quiet=True)
         gen_changed = [g for g, v in generated_state(base).items() if v != gen_before.get(g)]   # 1.7.4 pages
-        if (new or out.get("connect") or touched or filed_any or mirrored or gen_changed) and commit \
+        if (new or news or touched or filed_any or mirrored or gen_changed) and commit \
                 and (base / ".git").exists():
             per = ", ".join(f"{k} {v}" for k, v in sorted(last.get("per_source", {}).items()))
             msg = f"watch: collect {new} new" + (f" ({per})" if per else "") if new else \
                 ("watch: file" if touched else "watch: file (already known)" if filed_any else
-                 "watch: auto-connect" if out.get("connect") else "watch: mirror " + ", ".join(mirrored)
+                 "watch: auto-connect" if news else "watch: mirror " + ", ".join(mirrored)
                  if mirrored else "watch: generated pages")
             if touched:
                 msg += f", filed on {len(touched)} page(s)"
@@ -10165,6 +10183,9 @@ ENGINE_SAFE = {         # Syncthing + git: rules, agents, skills, memories, hook
 ENGINE_GIT_ONLY = {     # git only (the pre-commit guard reads their content first); never Syncthing
     "claude*": ("settings.json", "plugins/installed_plugins.json", "plugins/known_marketplaces.json"),
 }
+ENGINE_GIT_UNDER_DENY = {   # git only, inside a denied folder: Claude Code's auto-memory notes (one level, *.md only);
+    "claude*": ("projects/*/memory/*.md",),    # the deny file names (secret-looking) still win
+}
 ENGINE_DENY_FILES = (".credentials*", ".claude.json*", ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx",
                      "id_rsa*", "id_ed25519*", "id_ecdsa*", "auth.json", "auth-*.json", "*token*.json", "*.token",
                      "*credentials*", "*secret*.json", "oauth*.json", "*.db", "*.db-*", "*.sqlite*", "*.log",
@@ -10221,6 +10242,10 @@ def engine_rule(rel, shares=None):
     if len(parts) < 2:
         return "sync" if rel in ("README.md",) else "no"
     tool, r = parts[0], "/".join(parts[1:])
+    if not any(fnmatch.fnmatchcase(x, g) for x in parts[1:] for g in ENGINE_DENY_FILES) and \
+            any(fnmatch.fnmatchcase(tool, k) and any(_glob_rx(g).match(r) and _wild_dirs_ok(g, r) for g in pats)
+                for k, pats in ENGINE_GIT_UNDER_DENY.items()):
+        return "git"
     if any(fnmatch.fnmatchcase(parts[-1], g) for g in ENGINE_DENY_FILES) or \
             any(fnmatch.fnmatchcase(d, g) for d in parts[1:-1] for g in ENGINE_DENY_DIRS) or \
             (len(parts) == 2 and any(fnmatch.fnmatchcase(parts[-1], g) for g in ENGINE_DENY_TOP)):
@@ -10232,6 +10257,12 @@ def engine_rule(rel, shares=None):
             if fnmatch.fnmatchcase(tool, k) and _safe_match(r, pats):
                 return kind
     return "no"
+
+
+def _wild_dirs_ok(pat, r):
+    """True when no folder of R that PAT's wildcards match is itself a denied folder name (ENGINE_GIT_UNDER_DENY)."""
+    return not any(seg != lit and any(fnmatch.fnmatchcase(seg, g) for g in ENGINE_DENY_DIRS)
+                   for seg, lit in zip(r.split("/")[:-1], pat.split("/")[:-1]))
 
 
 def _parents(pat):
@@ -10263,7 +10294,15 @@ def gitignore_layout(shares=None):
                                                                             f"!/engines/{k}/{sub}/**"]
     out.append("# hard denies last: they win over every line above")
     out += [f"/engines/**/{g}" for g in ENGINE_DENY_FILES]
-    out += [f"/engines/**/{d}/" for d in ENGINE_DENY_DIRS]
+    under = {g.split("/")[0] for pats in ENGINE_GIT_UNDER_DENY.values() for g in pats}
+    out += [f"/engines/**/{d}/**" if d in under else f"/engines/**/{d}/" for d in ENGINE_DENY_DIRS]
+    for k, pats in ENGINE_GIT_UNDER_DENY.items():           # a denied folder's contents only, so git can re-include
+        for g in pats:
+            out += [f"!/engines/{k}/{par}" for par in _parents(g)] + [f"!/engines/{k}/{g}"]
+            out += [f"/engines/{k}/{'/'.join(g.split('/')[:-1])}/{f}" for f in ENGINE_DENY_FILES]   # secrets win
+            for par in _parents(g):                         # a re-included wildcard folder with a denied name
+                if "*" in par.rstrip("/").split("/")[-1]:
+                    out += [f"/engines/{k}/{par[:-2]}{f}/" for f in ENGINE_DENY_FILES + ENGINE_DENY_DIRS]
     out += [f"/engines/*/{g}" for g in ENGINE_DENY_TOP]
     out += [f"/engines/{n}/{g}" for n, pats in sorted({**ENGINE_HEAVY, **(shares or {}).get(HEAVY, {})}.items())
             for g in pats]                                                                     # regenerated, heavy
@@ -11287,6 +11326,10 @@ def vault_files(base, files, tool, root, undo=False, dry=False, what="the tool")
         if src.is_symlink():
             continue                                  # already a link (vaulted or something else): untouched
         e = entries.get(rel)
+        if e and e.get("fake"):
+            log.append(f"refused {rel}: its vault entry is marked \"fake\" (a vault-gate switch put a fake file "
+                       "there on purpose; the real secret stays in the vault)")
+            continue
         if os.path.lexists(dst) and not (e and e.get("vault") == str(dst)):
             log.append(f"refused {rel}: {dst} already exists in the vault (not from this base); move it away first")
             continue
@@ -11298,7 +11341,7 @@ def vault_files(base, files, tool, root, undo=False, dry=False, what="the tool")
             (root / tool).mkdir(exist_ok=True); os.chmod(root / tool, 0o700)
             isdir = src.is_dir()
             mode = _vault_dir(src, dst) if isdir else _vault_one(src, dst)
-            entries[rel] = {"vault": str(dst), "tool": tool, "mode": oct(mode), "since": (e or {}).get("since") or today()}
+            entries[rel] = {"vault": str(dst), "tool": tool, "mode": oct(mode), "since": (e or {}).get("since") or today(), **({"expires": e["expires"]} if (e or {}).get("expires") else {})}
             if isdir:
                 entries[rel]["kind"] = "dir"
             n += 1
@@ -11478,6 +11521,76 @@ def _revault_dir(src, dst):
     return "done"
 
 
+GATE_FAKE_MAX = 64 * 1024                         # is_gate_fake reads at most this much; bigger is never a fake
+GATE_FAKE_KEYS = {"OPENAI_API_KEY", "auth_mode", "tokens", "last_refresh"}       # codex auth.json, as the gate writes it
+GATE_FAKE_TOKEN_KEYS = {"id_token", "access_token", "refresh_token", "account_id"}
+GATE_REFRESH_RX = re.compile(r"vgrt\.[A-Za-z0-9_-]{12}\.[0-9]{9,11}\.[A-Za-z0-9_-]{43}")   # vault_gate/oauth.py
+                                                    # fake_refresh: id.issued.mac (only the gate can check the mac)
+
+
+def _no_dup_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")            # an earlier value of a key must never hide behind a later one
+    return dict(pairs)
+
+
+def _gate_fake_json(data):
+    """A codex auth.json written by the vault-gate switch: only the known keys; access_token and id_token end with
+    ".fake"; refresh_token is the gate's own signed token ("vgrt.") or a ".fake"; no API key."""
+    if not isinstance(data, dict) or not set(data) <= GATE_FAKE_KEYS or not isinstance(data.get("tokens"), dict):
+        return False
+    toks = data["tokens"]
+    if not set(toks) <= GATE_FAKE_TOKEN_KEYS or data.get("OPENAI_API_KEY") not in (None, ""):
+        return False
+    if not all(isinstance(toks.get(k), str) and toks[k].endswith(".fake") for k in ("access_token", "id_token")):
+        return False
+    if not all(v is None or isinstance(v, str) and len(v) <= 64              # plain labels, never a hidden secret
+               for v in (data.get("auth_mode"), data.get("last_refresh"), toks.get("account_id"))):
+        return False
+    rt = toks.get("refresh_token")
+    return rt in (None, "") or isinstance(rt, str) and (bool(GATE_REFRESH_RX.fullmatch(rt)) or rt.endswith(".fake"))
+
+
+def is_gate_fake(path):
+    """True only when the CONTENT of PATH is a vault-gate fake: a regular file (not a link, opened without following
+    one), at most 64 KiB. JSON: a codex auth.json as the gate writes it (_gate_fake_json). Any other text: every
+    non-empty value (after "=" or ":", or the whole line; an inline " #" comment does not count) contains "FAKE". Registry
+    metadata (fake=true) is not enough. Never prints or returns the content."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > GATE_FAKE_MAX:
+            return False
+        raw = os.read(fd, GATE_FAKE_MAX + 1)
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    finally:
+        os.close(fd)
+    if len(raw) > GATE_FAKE_MAX:
+        return False
+    try:
+        return _gate_fake_json(json.loads(text, object_pairs_hook=_no_dup_keys))
+    except RecursionError:
+        return False                                  # too deep to judge: never a fake
+    except ValueError:
+        if text.lstrip("\ufeff \t\r\n")[:1] in ("{", "[") or text.startswith("\ufeff"):
+            return False                              # JSON-looking but not valid JSON: never a fake
+    vals = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sep = "=" if "=" in line else ":" if ":" in line else None    # KEY=value, key: value, or a bare value
+        v = line.split(sep, 1)[1] if sep else line
+        vals.append(re.split(r"\s#", v, maxsplit=1)[0].strip())
+    return bool(vals) and all("FAKE" in v for v in vals)
+
+
 def revault(base, name=None, dry=False):
     """For every vaulted path (the vault registry) that a tool replaced with a real file or folder: put the new
     bytes in the vault and the link back. Cheap when nothing changed: one lstat per recorded path. NAME limits it to
@@ -11495,6 +11608,12 @@ def revault(base, name=None, dry=False):
         except OSError:
             continue                                      # missing: doctor reports the broken link
         if stat.S_ISLNK(st.st_mode) or not isinstance(v, str) or not v:
+            continue
+        if e.get("fake"):                                 # a vault-gate switch put a FAKE here on purpose (the real
+            if is_gate_fake(p):                           # secret is in the gate): never copy it over the vault
+                continue
+            log.append(f"REAL value at fake=true path {rel}: a login wrote over the gate fake; move it out and rotate "
+                       "(not re-vaulted)")
             continue
         isdir, dst = e.get("kind") == "dir", pathlib.Path(v)
         if not (stat.S_ISDIR(st.st_mode) if isdir else stat.S_ISREG(st.st_mode)):
@@ -11594,7 +11713,8 @@ def vault_found(base):
                 out += [(top, p) for p in vault_secrets(c)]
             elif c.is_file() and vault_secret_name(c.name):
                 out.append((top, c))
-    return out
+    fake = {k for k, v in vault_entries(base).items() if v.get("fake") and is_gate_fake(base / k)}   # gate fakes only
+    return [(t, p) for t, p in out if p.relative_to(base).as_posix() not in fake]
 
 
 def vault_in_reg(parts, entries):
@@ -11641,9 +11761,20 @@ def vault_rows(base):
     """[(level, text)] for doctor: real secret files under engines/ and data/, broken links, the count."""
     base, rows = pathlib.Path(base).resolve(), []
     entries = vault_entries(base)
-    for top, p in vault_found(base):
+    found = vault_found(base)
+    seen = {p.relative_to(base).as_posix() for _, p in found}
+    for rel, e in sorted(entries.items()):              # a fake=true path anywhere (apps/ too): real content = ERROR
+        q = base / rel
+        if e.get("fake") and rel not in seen and os.path.lexists(q) and not q.is_symlink() and not is_gate_fake(q):
+            rows.append(("ERROR", f"REAL value at fake=true path {rel}: a login wrote over the gate fake; "
+                                  "move it out and rotate"))
+    for top, p in found:
         rel = p.relative_to(base).as_posix()
         parts = rel.split("/")
+        if (entries.get(rel) or {}).get("fake"):          # vault_found keeps only real content at a fake=true path
+            rows.append(("ERROR", f"REAL value at fake=true path {rel}: a login wrote over the gate fake; "
+                                  "move it out and rotate"))
+            continue
         fix = f"brain.py engine vault {parts[1]}" if top == "engines" and len(parts) > 2 else \
             f"brain.py vault add {rel}"
         again = ""
@@ -11684,6 +11815,35 @@ def vault_rows(base):
     return rows
 
 
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def vault_expires(base, path, date=None, clear=False):
+    """vault expires PATH YYYY-MM-DD [--clear]: record (or remove) when a vaulted secret runs out. Only the date
+    is stored, never the secret (1.8.22)."""
+    base = pathlib.Path(base).resolve()
+    p = pathlib.Path(os.path.expanduser(path))
+    p = pathlib.Path(os.path.abspath(str(p if p.is_absolute() else base / p)))
+    p = pathlib.Path(os.path.realpath(p.parent)) / p.name        # the path itself is a link: only its folder resolves
+    rel = p.relative_to(base).as_posix() if in_dir(p.parent, base) and p != base else None
+    entries = vault_entries(base)
+    if rel not in entries:
+        raise SystemExit(f"vault expires: {path} is not a vaulted path of this base (see `vault list`)")
+    if clear:
+        entries[rel].pop("expires", None)
+    else:
+        try:
+            dt.date.fromisoformat(date or "")
+        except ValueError:
+            raise SystemExit(f"vault expires: {date!r} is not a date (YYYY-MM-DD)")
+        if not DATE_RE.fullmatch(date):
+            raise SystemExit(f"vault expires: {date!r} is not a date (YYYY-MM-DD)")
+        entries[rel]["expires"] = date
+    _vault_save(base, entries)
+    vault_page(base)
+    return [f"{rel}: expires " + ("cleared" if clear else date)]
+
+
 def vault_page(base):
     """Write wiki/secrets.md (tool, path in the base, path in the vault) when it changed. Never contents."""
     base, home = pathlib.Path(base).resolve(), home_dir()
@@ -11695,15 +11855,17 @@ def vault_page(base):
     except SystemExit:
         root = "?"
     sl = lambda e: "/" if e.get("kind") == "dir" else ""
+    exp = lambda e: e["expires"] if isinstance(e.get("expires"), str) and DATE_RE.fullmatch(e["expires"]) \
+        else "not recorded"
     rows = "\n".join(f"| {e.get('tool', '?')} | `{rel}{sl(e)}` | "
-                     f"`{home_rel(pathlib.Path(e.get('vault', '')), home)}{sl(e)}` |"
+                     f"`{home_rel(pathlib.Path(e.get('vault', '')), home)}{sl(e)}` | {exp(e)} |"
                      for rel, e in sorted(entries.items()))
     body = (f"# Secrets in the vault\n\n{VAULT_MARK}\n\n"
             f"The secret files of the tools live outside the base in one vault: `{root}` (mode 700, one sub-folder "
             "per tool, never in git or Syncthing). The base keeps a link at the old path, so each tool finds its "
             "login where it always did. Move one in: `brain.py engine vault NAME` or `brain.py vault add PATH`; "
             "back: the same with `--undo`.\n\n"
-            + ("| tool | path in the base | path in the vault |\n|---|---|---|\n" + rows + "\n" if rows else
+            + ("| tool | path in the base | path in the vault | expires |\n|---|---|---|---|\n" + rows + "\n" if rows else
                "No secret is in the vault.\n"))
     cur = read(p) or ""
     if cur.split("\n---\n", 1)[-1].strip() == body.strip():
@@ -11735,7 +11897,10 @@ GIT_PROBES = (("engines/x/.credentials.json", True), ("engines/x/.claude.json", 
               ("data/x.bin", True), ("engines/x/CLAUDE.md", False), ("engines/x/skills/s/SKILL.md", False),
               ("engines/x/memories/MEMORY.md", False), ("engines/x/skills/s/.env", True),
               ("engines/x/skills/x-token-spend/SKILL.md", False), ("engines/x/auth-profiles.json", True),
-              ("engines/claude/settings.json", False), ("engines/x/skills/s/sessions/a.md", True))
+              ("engines/claude/settings.json", False), ("engines/x/skills/s/sessions/a.md", True),
+              ("engines/claude/projects/k/memory/MEMORY.md", False), ("engines/claude/projects/k/a.jsonl", True),
+              ("engines/claude/projects/k/memory/sub/a.md", True), ("engines/x/projects/k/memory/a.md", True),
+              ("engines/claude/projects/k/memory/my-credentials.md", True))
 
 
 def looks_secret(text):
@@ -13341,6 +13506,15 @@ def is_own_repo(d):
     return bool(top) and os.path.realpath(top) == os.path.realpath(d)
 
 
+def is_linked_worktree(d):
+    """True when folder D is a linked worktree of another repo (its .git is a file `gitdir: .../worktrees/X`), e.g. a
+    team's projects/<repo>-rv-<N> folder: not a project of its own (its main repo lists it under `worktrees`)."""
+    g = pathlib.Path(d) / ".git"
+    m = re.match(r"gitdir: (.+)", (read(g) or "").split("\n", 1)[0].rstrip("\r")) if g.is_file() else None
+    gd = pathlib.Path(d) / m.group(1) if m else None   # spaces kept as git keeps them; an absolute gitdir wins
+    return bool(gd) and (gd / "commondir").is_file()  # a --separate-git-dir repo has no commondir
+
+
 def project_info(repo):
     return {"remote": git_out("-C", str(repo), "remote", "get-url", "origin"),
             "branch": git_out("-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"),
@@ -13352,11 +13526,33 @@ def projects_scan(base):
     reg = reg_load(base, PROJECTS_REG)
     ps = reg.setdefault("projects", {})
     for d in sorted((base / "projects").iterdir()) if (base / "projects").is_dir() else []:
-        if d.is_dir() and not d.name.startswith(".") and is_own_repo(d):
+        if d.is_dir() and not d.name.startswith(".") and is_own_repo(d) and not is_linked_worktree(d):
             ps[d.name] = project_info(d)
+    for slug in [s for s in ps if is_linked_worktree(base / "projects" / s)]:
+        ps.pop(slug)                                    # listed by an older scan: its main repo lists it
     reg_save(base, PROJECTS_REG, reg)
-    return [f"{s}: {p.get('remote') or 'local only (no remote)'} [{p.get('branch')}]"
-            + (f", {len(p['worktrees'])} worktree(s)" if p.get("worktrees") else "") for s, p in sorted(ps.items())]
+    local = reg.get("local_only") or {}                 # {folder: why}: projects/ folders kept on purpose without git
+    if not isinstance(local, dict):
+        local = {}
+        out_bad = ['projects.json "local_only" must be a map {"name": "why"}: ignored']
+    else:
+        out_bad = []
+    out = [f"{s}: {p.get('remote') or 'local only (no remote)'} [{p.get('branch')}]"
+           + (f", {len(p['worktrees'])} worktree(s)" if p.get("worktrees") else "") for s, p in sorted(ps.items())]
+    for s, why in sorted(local.items()):
+        if not (base / "projects" / s).is_dir():
+            out.append(f"{s}: listed under \"local_only\" but projects/{s} is gone -> remove it from \"local_only\"")
+        elif s in ps:
+            out.append(f"{s}: listed under \"local_only\" but it is a git project -> remove it from \"local_only\"")
+        else:
+            out.append(f"{s}: local only, no git ({why})")
+    out += out_bad
+    for d in sorted((base / "projects").iterdir()) if (base / "projects").is_dir() else []:
+        if d.is_dir() and not d.name.startswith(".") and d.name not in ps and d.name not in local \
+                and not (d / ".git").exists():
+            out.append(f"{d.name}: no git and not in projects.json -> `git init` it, or list it under \"local_only\" "
+                       "in projects.json ({\"name\": \"why\"})")
+    return out
 
 
 def projects_clone(base, dry_run=False):
@@ -15753,14 +15949,17 @@ def main(argv):
         if cmd == "vault":
             if sub == "add" and len(rest) == 2:
                 log = vault_add(base, rest[1], undo, dry)
+            elif sub == "expires" and not (flags - {"--clear"} - {x for x in flags if isinstance(x, tuple) and x[0] == "--base"}) and ("--clear" in flags and len(rest) == 2
+                                                                or "--clear" not in flags and len(rest) == 3):
+                log = vault_expires(base, rest[1], rest[2] if len(rest) == 3 else None, "--clear" in flags)
             elif sub == "root" and len(rest) in (1, 2):
                 log = vault_set_root(base, rest[1] if len(rest) == 2 else None)
             elif sub == "list" and len(rest) == 1:
                 ent = vault_entries(base)
-                log = [f"vault: {vault_root(base)}"] + [f"{e.get('tool')}: {r} -> {e.get('vault')}"
+                log = [f"vault: {vault_root(base)}"] + [f"{e.get('tool')}: {r} -> {e.get('vault')}" + (f" (expires {e['expires']})" if e.get("expires") else "")
                                                          for r, e in sorted(ent.items())]
             else:
-                print("usage: vault add PATH [--undo] [--dry-run] | vault root [PATH] | vault list"); return 1
+                print("usage: vault add PATH [--undo] [--dry-run] | vault expires PATH YYYY-MM-DD|--clear | vault root [PATH] | vault list"); return 1
             print("\n".join(log)); return 0
         if cmd == "engine":
             if sub in ("adopt", "release", "mirror", "unmirror") and len(rest) != 2 or \
