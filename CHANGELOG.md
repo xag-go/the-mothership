@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.2.43 (2026-12-11)
+- Vendors Skeleton Base 1.8.24 (ae8c13b): base sessions never erase each other's work. When a tidy run fails its checks, it puts back only its own pages, and it keeps a copy of anything it replaces. tidy and watch commit only their own exact files, built in a private git index, so a session's staged or unfinished files are never swept. The generated `wiki/secrets.md` keeps a copy of hand edits. watch makes no commit for a collector run log alone. `projects prune --merged` keeps worktrees claimed on the work board. Frugal-Bridge unchanged.
+
 ## v1.2.42 (2026-12-11)
 - Vendors Skeleton Base 1.8.23 (d541506), with 1.8.22: Claude Code's auto-memory notes (`engines/claude*/projects/*/memory/*.md`) are kept in the base's git (git only; secret-looking names still refused); `projects scan` skips linked worktrees and reads a `local_only` map; `watch` no longer commits when nothing real was connected; old connect backups are pruned; `wiki/secrets.md` has an "expires" column. 1.8.23: a vault entry marked `"fake": true` is skipped only when the file really is a vault-gate fake (content check); a real value there is an ERROR in doctor and is never re-vaulted. Frugal-Bridge unchanged.
 

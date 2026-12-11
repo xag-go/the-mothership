@@ -1,2 +1,0 @@
-bump: patch
-- Vendors Skeleton Base 1.8.24 (ae8c13b): base sessions never erase each other's work. When a tidy run fails its checks, it puts back only its own pages, and it keeps a copy of anything it replaces. tidy and watch commit only their own exact files, built in a private git index, so a session's staged or unfinished files are never swept. The generated `wiki/secrets.md` keeps a copy of hand edits. watch makes no commit for a collector run log alone. `projects prune --merged` keeps worktrees claimed on the work board. Frugal-Bridge unchanged.
