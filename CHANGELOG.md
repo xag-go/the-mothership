@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.41 (2026-12-11)
+- Vendors Skeleton Base 1.8.21 (6ff342c): the Python 3.12/3.13 fix of 1.8.19 is now local to `brain.py` (its own
+  Path class), so importing `brain.py` no longer changes `pathlib.Path` for the whole program. Frugal-Bridge
+  unchanged (745e0c5).
+
 ## v1.2.40 (2026-12-11)
 - Vendors Skeleton Base 1.8.20 (021e76c): `brain.py lint` skips pages with `status: superseded` or `archived` in the
   duplicate-facts check, and skips the size check for them and for pages that give a `size_ok:` reason. Frugal-Bridge
