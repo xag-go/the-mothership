@@ -142,7 +142,8 @@ def _leaks(since=None):
     for d in _REAL_DIRS:
         for dp, dns, fns in os.walk(d, followlinks=False):
             dns[:] = [x for x in dns if x not in ("projects", "sessions", "logs", "cache", "node_modules", ".git",
-                                                  "file-history", "shell-snapshots", "todos", "debug", "statsig")]
+                                                  "file-history", "shell-snapshots", "todos", "debug", "statsig",
+                                                  "user-messages")]   # 1.8.25: a person's words, rewritten by a hook
             for fn in fns:
                 f = os.path.join(dp, fn)
                 try:
@@ -3855,6 +3856,17 @@ if mode == "session-other":      # another session edits another page and create
     pathlib.Path(os.environ["FAKE_OTHER"]).write_text(os.environ["FAKE_OTHER_TEXT"])
     pathlib.Path(os.environ["FAKE_NEWPAGE"]).write_text(os.environ["FAKE_OTHER_TEXT"])
     mode = "break"
+if mode.startswith("inbox-dest"):    # inbox job: the batch's facts go to FAKE_DEST, which already cites their raw
+    u = pathlib.Path("wiki/unsorted.md")
+    t = u.read_text()
+    got = [l for l in t.splitlines() if re.match(r"- \d{4}", l) and "[raw]" in l]
+    d = pathlib.Path(os.environ["FAKE_DEST"])
+    d.write_text(d.read_text().rstrip("\n") + "\n" + "\n".join(
+        re.sub(r"^- \d{4}-\d{2}-\d{2} \S+ [^:]*: ", "- ", l).split(" ([raw]")[0] for l in got) + "\n")
+    t = "\n".join(l for l in t.splitlines() if l not in got) + "\n"
+    u.write_text(t.split("---\n", 2)[-1] if mode == "inbox-dest-break" else t)
+    print(json.dumps({"result": "ok", "total_cost_usd": 0.001, "usage": {"input_tokens": 10, "output_tokens": 5}}))
+    sys.exit(0)
 m = re.search(r"current folder: (wiki/\S+?\.md)\.", prompt) or re.search(r"inbox page (wiki/\S+?\.md) ", prompt)
 p = pathlib.Path(m.group(1))
 t = p.read_text()
@@ -4088,6 +4100,586 @@ class TidyTests(FileBase):
         block = "---\ntitle: R\nsources:\n# from the inbox\n  - raw/inbox/collected/c/f.md\nupdated: 2026-11-11\n---\n"
         got = B.tidy_pages(job, {}, {"wiki/p.md": fm + "x\n", "wiki/q.md": prose, "wiki/r.md": block})
         self.assertEqual(got, {B.UNSORTED, "wiki/p.md", "wiki/r.md"})
+
+    def _repo(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        git(self.base, "add", "-A"); git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                         "commit", "-qm", "start")
+
+    def test_robot_commits_the_text_it_wrote_not_a_session_edit_made_after(self):
+        """Codex audit of 1.8.24 #2: a page clean at the start, written by the robot, then a session adds a paragraph
+        before the commit: the commit holds only the robot's text; the paragraph stays the session's."""
+        self._repo()
+        pg = self.base / "wiki/projects/project-alpha.md"
+        robot = pg.read_text() + "\n- robot line\n"
+        pg.write_text(robot)
+        pg.write_text(robot + "\nSESSION PARAGRAPH AFTER THE ROBOT\n")
+        got = B.commit_only(self.base, ["wiki/projects/project-alpha.md"], "robot", "r", "r@localhost", set(),
+                            content={"wiki/projects/project-alpha.md": robot})
+        self.assertEqual(got, ["wiki/projects/project-alpha.md"])
+        self.assertEqual(git(self.base, "show", "HEAD:wiki/projects/project-alpha.md").strip(), robot.strip())
+        self.assertIn("SESSION PARAGRAPH", git(self.base, "diff", "--", "wiki/projects/project-alpha.md"))
+        self.assertEqual(git(self.base, "diff", "--cached", "--name-only"), "", "the shared index matches HEAD")
+
+    def test_a_page_a_session_saved_during_filing_is_left_for_the_session_with_its_bookkeeping(self):
+        self._repo()
+        pg = self.base / "wiki/projects/project-alpha.md"
+        collected_item(self.base, "kilo", "~/.local/share/kilo/memory/a/project.md",
+                       "# Project Alpha\n\nProject Alpha needs a privacy page before launch.\n")
+        real, done = B.read, []
+
+        def racing_read(path):
+            t = real(path)
+            if pathlib.Path(path) == pg and not done:
+                done.append(1)
+                pg.write_text(t + "\nSESSION SAVED MEANWHILE\n")
+            return t
+        with mock.patch.object(B, "read", racing_read):
+            rep = B.file_items(self.base, quiet=True)
+        self.assertIn("wiki/projects/project-alpha.md", rep["shared"])
+        touched = sorted({d["page"] for d in rep["decisions"] if d.get("action") == "file"})
+        B.git_commit(self.base, "watch: file", touched + [B.FILED, ".brain/manifest.json"], set(),
+                     content=rep["wrote"], skip=rep["shared"])
+        files = git(self.base, "show", "--name-only", "--format=", "HEAD").split()
+        self.assertNotIn("wiki/projects/project-alpha.md", files)
+        self.assertNotIn(B.FILED, files, "bookkeeping waits with its page")
+        self.assertIn("SESSION SAVED MEANWHILE", pg.read_text())
+
+    def test_a_hand_note_in_the_index_never_goes_into_a_robot_commit(self):
+        self._repo()
+        idx = self.base / "wiki/index.md"
+        idx.write_text(idx.read_text() + "\nMY HAND NOTE OUTSIDE THE LIST\n")           # a session, unsaved in git
+        (self.base / "wiki/new-page.md").write_text("---\ntitle: New\nsummary: s\nsources: []\nupdated: 2026-11-11\n"
+                                                   "scope: private\n---\n\n# New\n")
+        B.build_index(self.base, quiet=True)
+        got = B.commit_only(self.base, ["wiki/index.md"], "robot", "r", "r@localhost", {"wiki/index.md"})
+        self.assertEqual(got, ["wiki/index.md"])
+        head = git(self.base, "show", "HEAD:wiki/index.md")
+        self.assertIn("[[new-page]]", head, "the generated list is committed")
+        self.assertNotIn("MY HAND NOTE", head, "the hand note stays the session's")
+        self.assertIn("MY HAND NOTE", idx.read_text())
+
+    def test_index_sync_holds_the_lock_so_a_session_add_cannot_slip_in(self):
+        self._repo()
+        f = self.base / "notes/robot.txt"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("robot\n")
+        old = git(self.base, "rev-parse", "HEAD").strip()
+        git(self.base, "add", "notes/robot.txt")
+        git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "robot",
+            "--no-verify")
+        new = git(self.base, "rev-parse", "HEAD").strip()
+        git(self.base, "rm", "-q", "--cached", "notes/robot.txt")      # the shared index still holds the OLD state
+        real, seen = B.gitz, []
+
+        def racing(base, *a, env=None, inp=None):
+            out = real(base, *a, env=env, inp=inp)
+            if a[:1] == ("ls-files",) and not seen:                   # a session's `git add` right after our read
+                f.write_text("session version\n")
+                seen.append(subprocess.run(["git", "-C", str(self.base), "add", "notes/robot.txt"],
+                                           capture_output=True).returncode)
+            return out
+        with mock.patch.object(B, "gitz", racing):
+            self.assertTrue(B.sync_index(self.base, old, new, ["notes/robot.txt"]))
+        self.assertNotEqual(seen, [0], "the session's add waited for the lock instead of being overwritten")
+        self.assertFalse((self.base / ".git/index.lock").exists())
+        self.assertEqual(git(self.base, "diff", "--cached", "--name-only"), "")
+
+    def test_failed_inbox_job_does_not_claim_a_page_that_already_cited_its_raw(self):
+        job = {"page": B.UNSORTED, "bullets": ["- 2026-11-11 codex x: a fact ([raw](../raw/inbox/collected/c/f.md))"]}
+        fm = "---\ntitle: P\nsources: [raw/inbox/collected/c/f.md]\nupdated: 2026-11-11\nscope: private\n---\n"
+        got = B.tidy_pages(job, {"wiki/p.md": fm + "old\n"}, {"wiki/p.md": fm + "a session edit\n"})
+        self.assertEqual(got, {B.UNSORTED}, "the citation was there before: the change is a session's")
+
+    # ---- 1.8.25: Codex round 25 on 1.8.24 + f96226a (red on f96226a first)
+    def _commit_all(self, msg="state"):
+        git(self.base, "add", "-A")
+        git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", msg)
+
+    def tidy_here(self, mode="merge", patches=(), **kw):
+        """tidy_main in this process, so a test can race it (patch a function); the harness is the fake one."""
+        env = {"PATH": self.path, "FAKE_LOG": str(self.log), "FAKE_TIDY": mode, "FAKE_BASE": str(self.base),
+               "HOME": str(self.home), **{k: str(v) for k, v in (kw.pop("extra", None) or {}).items()}}
+        with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.dict(os.environ, env))
+            for name, fn in patches:
+                st.enter_context(mock.patch.object(B, name, fn))
+            out = io.StringIO()
+            st.enter_context(contextlib.redirect_stdout(out))
+            B.tidy_main(self.base, **kw)
+        return out.getvalue()
+
+    def test_tidy_commits_the_snapshot_it_checked_not_a_save_after_the_check(self):
+        """Codex r25 #1: a session saves the page after tidy_verify checked it: the commit holds the checked text."""
+        self._repo()
+        self.alpha_lines(5)
+        self._commit_all("lines")
+        pg = self.base / "wiki/projects/project-alpha.md"
+        real = B.tidy_verify
+
+        def racing(*a, **k):
+            out = real(*a, **k)
+            pg.write_text(pg.read_text() + "\nSESSION SAVED AFTER THE CHECK\n")
+            return out
+        out = self.tidy_here(patches=[("tidy_verify", racing)])
+        self.assertIn("1 page(s) merged", out)
+        head = git(self.base, "show", "HEAD:wiki/projects/project-alpha.md")
+        self.assertIn("copper buttons", head)
+        self.assertNotIn("SESSION SAVED AFTER THE CHECK", head)
+        self.assertIn("SESSION SAVED AFTER THE CHECK", pg.read_text())
+
+    def test_watch_leaves_a_page_a_session_changed_before_filing_read_it(self):
+        """Codex r25 #2: a session edit made after watch's git status but before filing reads the page is in the
+        text filing starts from: the page differs from HEAD there, so it is the session's to commit."""
+        self._repo()
+        pg = self.base / "wiki/projects/project-alpha.md"
+        pg.write_text(pg.read_text() + "\nSESSION EDIT BEFORE FILING\n")      # after dirty0 was taken (set())
+        collected_item(self.base, "kilo", "~/.local/share/kilo/memory/a/project.md",
+                       "# Project Alpha\n\nProject Alpha needs a privacy page before launch.\n")
+        rep = B.file_items(self.base, quiet=True)
+        self.assertIn("wiki/projects/project-alpha.md", rep["shared"])
+        touched = sorted({d["page"] for d in rep["decisions"] if d.get("action") == "file"})
+        B.git_commit(self.base, "watch: file", touched + [B.FILED, ".brain/manifest.json"], set(),
+                     content=rep["wrote"], skip=rep["shared"])
+        self.assertNotIn("SESSION EDIT", git(self.base, "show", "HEAD:wiki/projects/project-alpha.md"))
+        self.assertIn("SESSION EDIT BEFORE FILING", pg.read_text())
+
+    def _inbox_with_cited_dest(self):
+        self._repo()
+        collected_item(self.base, "gemini", "~/.gemini/memory-rain.md", "The user likes the amber colour for rain.\n")
+        self.run_file()
+        self.assertEqual(len(self.collected_lines("unsorted.md")), 1)
+        raw = sorted(B.cited_raws("\n".join(self.collected_lines("unsorted.md"))))[0]
+        dest = self.base / "wiki/people/rain.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(f"---\ntitle: Rain\nsummary: Rain notes.\nsources: [{raw}]\nupdated: 2026-11-11\n"
+                        "scope: private\n---\n\n# Rain\n\n- An earlier fact from the same note.\n")
+        B.build_index(self.base, quiet=True)
+        self._commit_all("dest")
+        return dest
+
+    def test_inbox_tidy_may_add_a_second_fact_to_a_page_already_citing_its_raw(self):
+        """Codex r25 #3: the destination already cites the raw (first fact): merging the second fact is tidy's."""
+        dest = self._inbox_with_cited_dest()
+        out = self.tidy_here(mode="inbox-dest", force=True, extra={"FAKE_DEST": dest})
+        self.assertIn("1 page(s) merged", out)
+        self.assertIn("amber colour", git(self.base, "show", "HEAD:wiki/people/rain.md"))
+
+    def test_failed_inbox_tidy_puts_back_its_edit_of_a_page_already_citing_its_raw(self):
+        dest = self._inbox_with_cited_dest()
+        before = dest.read_text()
+        out = self.tidy_here(mode="inbox-dest-break", force=True, extra={"FAKE_DEST": dest})
+        self.assertIn("put back", out)
+        self.assertEqual(dest.read_text(), before, "no half-applied tidy edit left for the retry")
+
+    def test_failed_inbox_tidy_keeps_a_session_save_on_a_page_already_citing_its_raw(self):
+        """The page changed after the harness left it (a session's save): keep the session's text, log it."""
+        dest = self._inbox_with_cited_dest()
+        real = B.tidy_verify
+
+        def racing(*a, **k):
+            out = real(*a, **k)
+            dest.write_text(dest.read_text() + "\nSESSION SAVE AFTER THE HARNESS\n")
+            return out
+        out = self.tidy_here(mode="inbox-dest-break", force=True, extra={"FAKE_DEST": dest},
+                             patches=[("tidy_verify", racing)])
+        self.assertIn("put back", out)
+        self.assertIn("SESSION SAVE AFTER THE HARNESS", dest.read_text())
+        self.assertIn("wiki/people/rain.md", (self.base / "progress/agents.log").read_text())
+
+    def test_held_bookkeeping_is_not_committed_by_a_later_run(self):
+        """Codex r25 #4: run 1 holds its page (a session saved it) and its filed.json; run 2 files another item on
+        another page: filed.json still names run 1's uncommitted page, so it waits again."""
+        self._repo()
+        pg = self.base / "wiki/projects/project-alpha.md"
+        collected_item(self.base, "kilo", "~/.local/share/kilo/memory/a/project.md",
+                       "# Project Alpha\n\nProject Alpha needs a privacy page before launch.\n")
+        rep = B.file_items(self.base, quiet=True)
+        pg.write_text(pg.read_text() + "\nSESSION SAVED MEANWHILE\n")      # held: the session's to commit
+        head0 = git(self.base, "rev-parse", "HEAD").strip()
+        collected_item(self.base, "gemini", "~/.gemini/memory-rain.md", "The user likes the amber colour for rain.\n")
+        dirty0 = B.git_changed(self.base)
+        rep = B.file_items(self.base, quiet=True)
+        touched = sorted({d["page"] for d in rep["decisions"] if d.get("action") == "file"})
+        self.assertNotIn("wiki/projects/project-alpha.md", touched)
+        B.git_commit(self.base, "watch: file", touched + [B.FILED, ".brain/manifest.json"], dirty0,
+                     content=rep["wrote"], skip=rep["shared"])
+        files = git(self.base, "diff", "--name-only", head0, "HEAD").split()
+        self.assertNotIn(B.FILED, files, "filed.json names a page still uncommitted")
+        self.assertNotIn(".brain/manifest.json", files)
+
+    def test_index_write_keeps_a_hand_note_saved_while_the_list_was_built(self):
+        """Codex r25 #5: a session saves a note in wiki/index.md while index_text runs: the write keeps it."""
+        idx = self.base / "wiki/index.md"
+        real, done = B.index_text, []
+
+        def racing(text, root):
+            out = real(text, root)
+            if not done:
+                done.append(1)
+                idx.write_text(idx.read_text() + "\nMY HAND NOTE SAVED MEANWHILE\n")
+            return out
+        (self.base / "wiki/new-page.md").write_text("---\ntitle: New\nsummary: s\nsources: []\nupdated: 2026-11-11\n"
+                                                   "scope: private\n---\n\n# New\n")
+        with mock.patch.object(B, "index_text", racing):
+            B.build_index(self.base, quiet=True)
+        self.assertIn("MY HAND NOTE SAVED MEANWHILE", idx.read_text())
+        self.assertIn("[[new-page]]", idx.read_text())
+
+    # ---- 1.8.25: Codex round 26 (red first)
+    def test_failed_tidy_keeps_a_session_save_on_its_own_page_after_the_check(self):
+        """Codex r26: a page job fails; a session saved the page after the check: its text stays, the log says so."""
+        self.alpha_lines(5)
+        pg = self.base / "wiki/projects/project-alpha.md"
+        real = B.tidy_verify
+
+        def racing(*a, **k):
+            out = real(*a, **k)
+            pg.write_text(pg.read_text() + "\nSESSION SAVE AFTER THE CHECK\n")
+            return out
+        out = self.tidy_here(mode="break", tier="mid", patches=[("tidy_verify", racing)])
+        self.assertIn("put back", out)
+        self.assertIn("SESSION SAVE AFTER THE CHECK", pg.read_text())
+        self.assertIn("left as they are: wiki/projects/project-alpha.md", (self.base / "progress/agents.log").read_text())
+
+    def test_tidy_does_not_commit_a_session_edit_made_before_its_job_started(self):
+        """Codex r26: a session edits the page after tidy's git status but before the job reads it."""
+        self._repo()
+        self.alpha_lines(5)
+        self._commit_all("lines")
+        pg = self.base / "wiki/projects/project-alpha.md"
+        pg.write_text(pg.read_text().replace("Alpha is a sample web app.", "Alpha is a sample web app. SESSION EDIT"))
+        real, calls = B.git_changed, []
+
+        def late(base, paths=()):
+            calls.append(1)
+            return set() if len(calls) == 1 else real(base, paths)   # tidy's first status: before the session save
+        self.tidy_here(patches=[("git_changed", late)])
+        self.assertNotIn("SESSION EDIT", git(self.base, "show", "HEAD:wiki/projects/project-alpha.md"))
+        self.assertIn("SESSION EDIT", pg.read_text())
+
+    def test_sync_index_queues_when_a_git_read_fails(self):
+        """Codex r26: a failed ls-tree of the new commit must not look like 'file deleted' in the shared index."""
+        self._repo()
+        f = self.base / "notes/robot.txt"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("robot\n")
+        git(self.base, "add", "notes/robot.txt")
+        self._commit_all("one")
+        old = git(self.base, "rev-parse", "HEAD").strip()
+        f.write_text("robot 2\n")
+        git(self.base, "add", "notes/robot.txt")
+        git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "two")
+        new = git(self.base, "rev-parse", "HEAD").strip()
+        git(self.base, "reset", "-q", old, "--", "notes/robot.txt")      # shared index holds the OLD entry
+        real = B.gitz
+
+        def broken(base, *a, env=None, inp=None):
+            if a[:1] == ("ls-tree",) and new in a:
+                return 128, ""
+            return real(base, *a, env=env, inp=inp)
+        with mock.patch.object(B, "gitz", broken):
+            self.assertFalse(B.sync_index(self.base, old, new, ["notes/robot.txt"]))
+        self.assertIn("notes/robot.txt", git(self.base, "ls-files"), "the entry was not dropped")
+        self.assertEqual(len(list((self.base / B.INDEX_SYNC).glob("*.json"))), 1, "queued for the next commit")
+
+    def test_sync_index_works_in_a_repo_without_an_index_file(self):
+        """Codex r26: a fresh repo has no .git/index: a zero-byte copy is not a valid index."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        f = self.base / "maps/robot.txt"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("one\n")
+        self.assertEqual(B.commit_only(self.base, ["maps/robot.txt"], "robot", "r", "r@localhost", set()),
+                         ["maps/robot.txt"])
+        self.assertEqual(list((self.base / B.INDEX_SYNC).glob("*.json")) if (self.base / B.INDEX_SYNC).exists()
+                         else [], [], "nothing left queued")
+        self.assertIn("maps/robot.txt", git(self.base, "ls-files"))
+
+    # ---- 1.8.25: Codex round 27 (red first)
+    def test_tidy_skips_a_page_a_session_saved_between_two_of_its_jobs(self):
+        """Codex r27: job 1 writes the page, a session saves it, job 2 starts from that text: not committed."""
+        self._repo()
+        self.alpha_lines(5)
+        self._commit_all("lines")
+        pg = self.base / "wiki/projects/project-alpha.md"
+        real, seen = B.tidy_verify, []
+
+        def racing(*a, **k):
+            out = real(*a, **k)
+            if not seen:
+                seen.append(1)
+                pg.write_text(pg.read_text().replace("sample web app.", "sample web app. SESSION BETWEEN JOBS"))
+            return out
+        jobs = B.pending_jobs(self.base)
+        two = [jobs[0], dict(jobs[0])]                  # the same page twice in one run
+        with mock.patch.object(B, "tidy_check", lambda base, force: (True, ["test"], two)), \
+                mock.patch.object(B, "pending_jobs", lambda base: [j for j in two]):
+            self.tidy_here(patches=[("tidy_verify", racing)])
+        self.assertNotIn("SESSION BETWEEN JOBS", git(self.base, "show", "HEAD:wiki/projects/project-alpha.md"))
+
+    def test_commit_only_commits_nothing_when_the_private_index_cannot_be_read(self):
+        self._repo()
+        (self.base / "maps").mkdir(exist_ok=True)
+        (self.base / "maps/robot.txt").write_text("robot\n")
+        head = git(self.base, "rev-parse", "HEAD")
+        real = B.gitz
+
+        def broken(base, *a, env=None, inp=None):
+            if a[:1] == ("read-tree",):
+                return 128, ""
+            return real(base, *a, env=env, inp=inp)
+        with mock.patch.object(B, "gitz", broken):
+            self.assertEqual(B.commit_only(self.base, ["maps"], "robot", "r", "r@localhost", set()), [])
+        self.assertEqual(git(self.base, "rev-parse", "HEAD"), head)
+
+    def test_bookkeeping_waits_when_git_status_fails(self):
+        self._repo()
+        collected_item(self.base, "kilo", "~/.local/share/kilo/memory/a/project.md",
+                       "# Project Alpha\n\nProject Alpha needs a privacy page before launch.\n")
+        rep = B.file_items(self.base, quiet=True)
+        head = git(self.base, "rev-parse", "HEAD")
+        real = B.git_changed
+
+        def flaky(base, paths=()):
+            return None if list(paths) == ["wiki"] else real(base, paths)
+        with mock.patch.object(B, "git_changed", flaky):
+            B.git_commit(self.base, "watch: file", [B.FILED, ".brain/manifest.json"], set(), content=rep["wrote"])
+        self.assertNotIn(B.FILED, git(self.base, "diff", "--name-only", head.strip(), "HEAD").split())
+
+    def test_watch_commits_a_generated_page_as_it_detected_it(self):
+        """Codex r27: a session save after watch hashed a generated page and before it read the text again."""
+        self._repo()
+        g = self.base / "wiki/glossary.md"
+        gen = (g.read_text() if g.exists() else "# Glossary\n") + "\n- generated line\n"
+        real = B.read
+
+        def gen_write(base):
+            g.write_text(gen)
+            return []
+
+        def racing(path):
+            if pathlib.Path(path) == g and g.read_text() == gen:
+                g.write_text(gen + "SESSION SAVE AFTER DETECTION\n")
+            return real(path)
+        with mock.patch.object(B, "mirror_sync", gen_write), mock.patch.object(B, "read", racing):
+            B.watch_once(self.base, connect=False)
+        self.assertNotIn("SESSION SAVE", git(self.base, "show", "HEAD:wiki/glossary.md"))
+
+    # ---- 1.8.25: Codex round 28 (red first)
+    def test_robot_never_builds_on_a_commit_made_after_its_change_check(self):
+        """Codex r28 #1: a human commits after the robot's status check: the robot must not commit its older snapshot
+        on top of that newer HEAD (it would revert the human's edit)."""
+        self._repo()
+        f = self.base / "maps/robot.txt"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("robot\n")
+        real, done = B.git_changed, []
+
+        def racing(base, paths=()):
+            out = real(base, paths)
+            if not done:
+                done.append(1)
+                f.write_text("human\n")
+                git(self.base, "add", "maps/robot.txt")
+                git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "human")
+            return out
+        with mock.patch.object(B, "git_changed", racing):
+            B.commit_only(self.base, ["maps"], "robot", "r", "r@localhost", set(), content={"maps/robot.txt": "robot\n"})
+        self.assertEqual(git(self.base, "show", "HEAD:maps/robot.txt"), "human\n")
+
+    def test_watch_commits_a_deleted_generated_page_as_a_deletion_never_a_recreated_file(self):
+        """Codex r28 #2: watch saw the page deleted; a human recreates it before the commit: never commit that file."""
+        self._repo()
+        g = self.base / "wiki/glossary.md"
+        self.assertIn("wiki/glossary.md", git(self.base, "ls-files"))
+        real_commit = B.git_commit
+
+        def gen_delete(base):
+            g.unlink()
+            return []
+
+        def racing_commit(*a, **k):
+            g.write_text("HUMAN RECREATED\n")
+            return real_commit(*a, **k)
+        head = git(self.base, "rev-parse", "HEAD")
+        with mock.patch.object(B, "mirror_sync", gen_delete), mock.patch.object(B, "git_commit", racing_commit):
+            B.watch_once(self.base, connect=False)
+        self.assertNotEqual(git(self.base, "rev-parse", "HEAD"), head, "the robot committed")
+        self.assertNotIn("wiki/glossary.md", git(self.base, "ls-tree", "-r", "--name-only", "HEAD").split(),
+                         "the deletion it saw is what it committed")
+        self.assertNotIn("HUMAN RECREATED", git(self.base, "log", "-p", "-1", "--format=", "--", "wiki/glossary.md"))
+        self.assertEqual(g.read_text(), "HUMAN RECREATED\n", "the human's file stays on disk")
+
+    def test_watch_never_commits_its_deletion_over_a_human_commit_of_that_page(self):
+        """Codex r29 #1: after watch saw the page deleted, a human commits it back and edits it again: the robot
+        must not commit its deletion on top of the human's commit."""
+        self._repo()
+        g = self.base / "wiki/glossary.md"
+        real_commit = B.git_commit
+
+        def gen_delete(base):
+            g.unlink()
+            return []
+
+        def racing_commit(*a, **k):
+            g.write_text("HUMAN COMMITTED\n")
+            git(self.base, "add", "wiki/glossary.md")
+            git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "human")
+            g.write_text("HUMAN COMMITTED\nAND EDITED AGAIN\n")
+            return real_commit(*a, **k)
+        with mock.patch.object(B, "mirror_sync", gen_delete), mock.patch.object(B, "git_commit", racing_commit):
+            B.watch_once(self.base, connect=False)
+        self.assertEqual(git(self.base, "show", "HEAD:wiki/glossary.md"), "HUMAN COMMITTED\n")
+
+    def test_watch_does_not_take_a_read_error_for_a_deleted_generated_page(self):
+        """Codex r29 #2: only a confirmed absence is a deletion; another read error skips the page this run."""
+        self._repo()
+        g = self.base / "wiki/glossary.md"
+        real_rb, armed = B.pathlib.Path.read_bytes, []
+
+        def flaky(path, *a, **k):
+            if armed and str(path) == str(g):
+                raise PermissionError(13, "denied", str(path))
+            return real_rb(path, *a, **k)
+
+        def gen_edit(base):
+            g.write_text(g.read_text() + "\n- generated line\n")
+            armed.append(1)
+            return []
+        with mock.patch.object(B.pathlib.Path, "read_bytes", flaky), mock.patch.object(B, "mirror_sync", gen_edit):
+            B.watch_once(self.base, connect=False)
+        self.assertIn("wiki/glossary.md", git(self.base, "ls-tree", "-r", "--name-only", "HEAD").split())
+
+    def test_index_commit_stops_when_git_cannot_tell_if_the_index_page_is_committed(self):
+        """Codex r28 #3: git show AND git ls-tree fail: never rebuild wiki/index.md from nothing."""
+        self._repo()
+        (self.base / "wiki/new-page.md").write_text("---\ntitle: New\nsummary: s\nsources: []\nupdated: 2026-11-11\n"
+                                                   "scope: private\n---\n\n# New\n")
+        B.build_index(self.base, quiet=True)
+        head = git(self.base, "rev-parse", "HEAD")
+        real = B.gitz
+
+        def broken(base, *a, env=None, inp=None):
+            if a[:1] == ("show",) and str(a[1]).endswith(":wiki/index.md") or a[:1] == ("ls-tree",) and \
+                    "wiki/index.md" in a:
+                return 128, ""
+            return real(base, *a, env=env, inp=inp)
+        with mock.patch.object(B, "gitz", broken):
+            self.assertEqual(B.commit_only(self.base, ["wiki/index.md"], "robot", "r", "r@localhost", set()), [])
+        self.assertEqual(git(self.base, "rev-parse", "HEAD"), head)
+
+    # ---- 1.8.25: Codex round 30 (red first)
+    def _robot_file_and_start(self):
+        self._repo()
+        f = self.base / "maps/robot.txt"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("robot\n")
+        return f, git(self.base, "rev-parse", "HEAD").strip()
+
+    def _human_commit(self, msg):
+        git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", msg)
+
+    def test_robot_skips_a_file_a_human_committed_and_reverted_since_its_start(self):
+        """Codex r30 #1: start..HEAD trees are equal after a commit + revert; the file was still touched: skip it."""
+        f, start = self._robot_file_and_start()
+        f.write_text("human\n")
+        git(self.base, "add", "maps/robot.txt"); self._human_commit("human")
+        git(self.base, "rm", "-q", "--cached", "maps/robot.txt"); self._human_commit("revert")
+        f.write_text("robot\n")
+        got = B.commit_only(self.base, ["maps"], "robot", "r", "r@localhost", set(),
+                            content={"maps/robot.txt": "robot\n"}, base_rev=start)
+        self.assertEqual(got, [])
+
+    def test_robot_commits_nothing_when_its_start_is_not_an_ancestor_of_head(self):
+        f, start = self._robot_file_and_start()
+        (self.base / "other.txt").write_text("x\n")
+        git(self.base, "add", "other.txt"); self._human_commit("side")
+        side = git(self.base, "rev-parse", "HEAD").strip()
+        git(self.base, "reset", "-q", "--hard", start)
+        git(self.base, "commit", "-q", "--amend", "-m", "rewritten", "--allow-empty")   # HEAD no longer has start
+        f.write_text("robot\n")
+        self.assertNotEqual(side, "")
+        got = B.commit_only(self.base, ["maps"], "robot", "r", "r@localhost", set(), base_rev=start)
+        self.assertEqual(got, [])
+
+    def test_watch_takes_a_stat_error_for_a_read_error_not_a_deletion(self):
+        """Codex r30 #2: os.path.lexists() is False on a permission error too: only FileNotFoundError is a deletion."""
+        self._repo()
+        g = self.base / "wiki/glossary.md"
+        real_rb, real_lstat, armed = B.pathlib.Path.read_bytes, os.lstat, []
+
+        def flaky_rb(path, *a, **k):
+            if armed and str(path) == str(g):
+                raise PermissionError(13, "denied", str(path))
+            return real_rb(path, *a, **k)
+
+        def flaky_lstat(path, *a, **k):
+            if armed and str(path) == str(g):
+                raise PermissionError(13, "denied", str(path))
+            return real_lstat(path, *a, **k)
+
+        def gen_edit(base):
+            g.write_text(g.read_text() + "\n- generated line\n")
+            armed.append(1)
+            return []
+        with mock.patch.object(B.pathlib.Path, "read_bytes", flaky_rb), mock.patch.object(B.os, "lstat", flaky_lstat), \
+                mock.patch.object(B, "mirror_sync", gen_edit):
+            B.watch_once(self.base, connect=False)
+        self.assertIn("wiki/glossary.md", git(self.base, "ls-tree", "-r", "--name-only", "HEAD").split())
+
+    def test_watch_runs_on_when_a_generated_page_cannot_be_read_at_its_start(self):
+        """Codex r30 #3: an unreadable page in the first snapshot is left out for this run, not a crash."""
+        self._repo()
+        g = self.base / "wiki/glossary.md"
+        real_rb, armed = B.pathlib.Path.read_bytes, [1]
+
+        def flaky_rb(path, *a, **k):
+            if armed and str(path) == str(g):
+                raise PermissionError(13, "denied", str(path))
+            return real_rb(path, *a, **k)
+
+        def later(base):
+            armed.clear()
+            return []
+        with mock.patch.object(B.pathlib.Path, "read_bytes", flaky_rb), mock.patch.object(B, "mirror_sync", later):
+            B.watch_once(self.base, connect=False)
+        self.assertIn("wiki/glossary.md", git(self.base, "ls-tree", "-r", "--name-only", "HEAD").split())
+
+    # ---- 1.8.25: Codex round 31 (red first)
+    def test_robot_skips_a_file_a_merge_put_back_to_the_other_parents_copy(self):
+        """Codex r31 #1: history simplification hides a commit when a merge takes the second parent's copy."""
+        f, start = self._robot_file_and_start()
+        main = git(self.base, "rev-parse", "--abbrev-ref", "HEAD").strip()
+        git(self.base, "checkout", "-q", "-b", "side")
+        (self.base / "other.txt").write_text("side\n")
+        git(self.base, "add", "other.txt"); self._human_commit("side")
+        git(self.base, "checkout", "-q", main)
+        f.write_text("human\n")
+        git(self.base, "add", "maps/robot.txt"); self._human_commit("human")
+        git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "-q", "--no-ff",
+            "--no-commit", "side")
+        git(self.base, "rm", "-q", "--cached", "maps/robot.txt")        # the merge keeps side's copy: no file
+        self._human_commit("merge")
+        f.write_text("robot\n")
+        got = B.commit_only(self.base, ["maps"], "robot", "r", "r@localhost", set(),
+                            content={"maps/robot.txt": "robot\n"}, base_rev=start)
+        self.assertEqual(got, [])
+
+    def test_watch_leaves_out_a_generated_page_that_is_a_dangling_link_at_its_start(self):
+        """Codex r31 #2: a dangling link raises FileNotFoundError on read but exists: not 'absent' at the start."""
+        self._repo()
+        g = self.base / "wiki/glossary.md"
+        g.unlink()
+        os.symlink("nowhere-glossary.md", g)
+        git(self.base, "add", "wiki/glossary.md"); self._human_commit("link")
+
+        def human(base):
+            g.unlink()
+            g.write_text("HUMAN FILE\n")
+            return []
+        with mock.patch.object(B, "mirror_sync", human):
+            B.watch_once(self.base, connect=False)
+        self.assertNotIn("HUMAN FILE", git(self.base, "log", "-p", "-1", "--format=", "--", "wiki/glossary.md"))
 
     def test_commit_only_takes_file_names_literally(self):
         subprocess.run(["git", "init", "-q"], cwd=self.base)
@@ -11565,6 +12157,18 @@ class LeakGuardTests(unittest.TestCase):
         self.assertTrue(any(g.endswith("base-x/SKILL.md") for g in got), got)
         self.assertTrue(any(g.endswith("/base-x") for g in got), got)
         self.assertFalse(any("fine" in g for g in got), got)
+
+    def test_guard_skips_a_session_message_log(self):
+        """1.8.25: the 1.8.24 full run failed on a Frugal-Bridge message log (user-messages/<session>.md): a hook
+        rewrote it during the run and an old message quoted the words 'skb-recall-*'. A person's words are not a
+        test write."""
+        with tempfile.TemporaryDirectory() as d:
+            live = pathlib.Path(d) / "frugal-bridge"
+            (live / "user-messages").mkdir(parents=True)
+            (live / "user-messages" / "claude-code-abc.md").write_text("left from tests: skb-recall-*, skb-home-*\n")
+            with mock.patch(f"{__name__}._REAL_DIRS", [str(live)]):
+                got = _leaks(since=0)
+        self.assertEqual(got, [])
 
 
 # ---------------------------------------------------------------- v1.8.21: quiet paths are brain.py's own, not global
