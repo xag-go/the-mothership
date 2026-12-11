@@ -224,8 +224,27 @@ import sys
 import time
 import urllib.parse
 
+
+if sys.version_info < (3, 14):
+    # Python 3.14 made Path.exists()/is_dir()/is_file()/is_symlink() return False on ANY OSError. This tool is written
+    # for that; on 3.12/3.13 a path under a folder we may not read (a pinned guard, mode 000) raised PermissionError
+    # and stopped doctor. Same behaviour on every Python we support:
+    def _quiet(method):
+        def f(self, *a, **k):
+            try:
+                return method(self, *a, **k)
+            except OSError:
+                return False
+        f.__name__, f.__doc__ = method.__name__, method.__doc__
+        return f
+
+    for _n in ("exists", "is_dir", "is_file", "is_symlink", "is_mount", "is_socket", "is_fifo", "is_block_device",
+               "is_char_device"):
+        setattr(pathlib.Path, _n, _quiet(getattr(pathlib.Path, _n)))
+    del _n
+
 VERSION = "3"
-RELEASE = "1.8.18"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.19"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -13968,6 +13987,8 @@ def codex_skills_rows(base, home):
                                  f"{', '.join(twice[:8])}{f' (+{len(twice) - 8} more)' if len(twice) > 8 else ''}"
                                  " -> Codex lists each twice; keep one copy"))
     return rows
+
+
 
 
 def doctor(base, strict=False):

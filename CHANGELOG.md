@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.39 (2026-12-11)
+- Vendors Skeleton Base 1.8.19 (75e7693): the Python 3.12 fix (a small `Path.exists` / `is_dir` shim at the top of
+  `brain.py`, with a test) and the CI tests workflow. Frugal-Bridge is re-vendored from its current main (745e0c5); its
+  files did not change, only its manifest.
+
 ## v1.2.38 (2026-12-10)
 - Vendors Skeleton Base 1.8.18 (d81ecfe): `watch` vaults a new secret file in a tool's folder (such as Hermes'
   `.env.bak-<time>`, written on each update) on its next pass, with no human step. It uses the same rule as `doctor`,

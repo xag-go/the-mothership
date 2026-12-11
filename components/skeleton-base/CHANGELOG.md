@@ -2,6 +2,11 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.19 - 2026-12-11
+
+- Python 3.12 fix: `brain.py` has a small `Path.exists` / `is_dir` shim at the top, so the tools run on Python 3.12
+  (with a test). Also, a CI `tests` workflow now runs the whole suite on every pull request and on main.
+
 ## v1.8.18 - 2026-12-10
 
 - `watch` vaults a NEW secret file in a tool's folder, with no human step. Before, it only put back a vault link the
