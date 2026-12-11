@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.2.44 (2026-12-11)
+- Vendors Skeleton Base 1.8.25 (44ba37e): robots never sweep a session's edit made during their run. tidy and watch commit only the text they wrote and checked, build only on the commit they started from, skip every file someone committed since, and keep hand notes in `wiki/index.md`. Known limits are listed in the Skeleton Base changelog. Frugal-Bridge unchanged.
+
 ## v1.2.43 (2026-12-11)
 - Vendors Skeleton Base 1.8.24 (ae8c13b): base sessions never erase each other's work. When a tidy run fails its checks, it puts back only its own pages, and it keeps a copy of anything it replaces. tidy and watch commit only their own exact files, built in a private git index, so a session's staged or unfinished files are never swept. The generated `wiki/secrets.md` keeps a copy of hand edits. watch makes no commit for a collector run log alone. `projects prune --merged` keeps worktrees claimed on the work board. Frugal-Bridge unchanged.
 
