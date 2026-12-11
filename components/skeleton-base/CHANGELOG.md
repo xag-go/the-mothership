@@ -2,6 +2,18 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.23 - 2026-12-11
+- A vault entry marked `"fake": true` is skipped only when the file there really is a vault-gate fake, judged by its content: a regular file up to 64 KiB (never a link, pipe or device) that is either a codex `auth.json` as the gate writes it (only its known keys, `tokens.access_token` and `tokens.id_token` end with `.fake`, `refresh_token` has the shape of the gate's own `vgrt.<id>.<issued>.<mac>` (only the gate can check its signature) or ends with `.fake`, no API key, no repeated key) or a text file whose every value contains `FAKE`. If a login wrote a REAL secret over the fake (anywhere in the base, `apps/` too), `doctor` reports an ERROR ("REAL value at fake=true path ...: move it out and rotate") and `revault` leaves it alone (never copies it over the vault). Before, the flag alone hid it.
+
+## v1.8.22 - 2026-12-11
+- Claude Code's auto-memory notes (`engines/claude*/projects/*/memory/*.md`) are now kept in the base's git (git only, never Syncthing; the pre-commit guard reads them first). The rest of `projects/` (session logs) stays out, and a secret-looking file name (`*credentials*`, `*.token`, ...) still wins. `check` and `doctor` accept these notes.
+- `projects scan` no longer registers a linked worktree placed in `projects/` (for example a team's `<repo>-rv-7`) as a project of its own: its main repo lists it under `worktrees`.
+- `projects.json` can list folders kept on purpose without git under `"local_only": {"name": "why"}`. `projects scan` shows them, and names any other `projects/` folder that has no git and is not listed.
+- A vault entry marked `"fake": true` in `.brain/backups/vault.json` (a vault-gate switch put a fake plain file there on purpose; the real secret lives in the gate) is skipped by `engine revault`, `watch` and `doctor`: the fake is never copied over the real vault file.
+- watch no longer commits "watch: auto-connect" when nothing real was connected: the standing size WARNING and the Hermes skills note, printed on every run, are no news (the base was growing by a run-log commit every few minutes).
+- The daily backup prune now also cleans old `.brain/backups/connect-*` folders (older than your backups_days setting; the newest 3 always stay).
+- wiki/secrets.md has a fourth column "expires" (the date you record with `brain.py vault expires PATH YYYY-MM-DD`, `--clear` removes it; "not recorded" otherwise). Only the date is stored, never the secret.
+
 ## v1.8.21 - 2026-12-11
 
 - The Python 3.12/3.13 fix of 1.8.19 is now local to `brain.py`. Before, importing `brain.py` changed
