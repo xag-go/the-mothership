@@ -3475,6 +3475,31 @@ class FileTests(FileBase):
         self.assertEqual(filed["raws"][raw]["pages"], ["wiki/index.md"])
         self.assertIn("file: 0 item(s)", self.run_file().stdout, "nothing twice")
 
+    def test_two_idle_watch_runs_make_no_commit(self):
+        """1.8.22: a run that found nothing new must not commit (run-log lines and sha churn are no reason)."""
+        self.write(self.home, ".claude/CLAUDE.md", "# my rules\n")
+        self.write(self.home, ".claude.json", "{}\n")
+        self.write(self.home, ".codex/AGENTS.md", "# big rules\n" + "x" * 20000 + "\n")   # standing size WARNING
+        self.write(self.home, ".codex/config.toml", "")
+        self.ok("connect")
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        git(self.base, "add", "-A")
+        git(self.base, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "start")
+        for _ in range(2):                                    # settle: first runs may adopt/connect for real
+            self.ok("watch", "--once", "--base", self.base)
+        n = git(self.base, "rev-list", "--count", "HEAD").strip()
+        for _ in range(2):
+            r = self.ok("watch", "--once", "--base", self.base)
+        self.assertEqual(git(self.base, "rev-list", "--count", "HEAD").strip(), n,
+                         git(self.base, "log", "--stat", "-3") + r.stdout)
+        self.assertEqual(B.connect_news(["WARNING big file", "connected: gemini"]), ["connected: gemini"])
+        self.write(self.home, ".gemini/GEMINI.md", "# new tool\n")       # a real change: a new tool appears
+        r = self.ok("watch", "--once", "--base", self.base)
+        self.assertGreater(int(git(self.base, "rev-list", "--count", "HEAD").strip()), int(n),
+                           "a real auto-connect must still commit: " + r.stdout)
+        self.assertIn("gemini", r.stdout.lower())
+        self.assertIn("gemini", git(self.base, "show", "--stat", "--format=%s", "HEAD").lower())
+
     def test_watch_commits_the_bookkeeping_of_known_items(self):
         subprocess.run(["git", "init", "-q"], cwd=self.base)
         git(self.base, "add", "-A")
@@ -4455,6 +4480,69 @@ class EverythingInBaseTests(ToolHome):
         d = self.hb("doctor", "--base", str(self.base))
         self.assertIn("projects/Codex, which is not its own git repo", d.stdout + d.stderr)
 
+    def test_projects_scan_skips_linked_worktrees_and_lists_local_only(self):
+        """A linked worktree in projects/ (a team's <repo>-rv-N) is not a project; local_only folders are listed."""
+        lib = self.base / "projects/lib"
+        lib.mkdir(parents=True)
+        self.git(lib, "init", "-q", "-b", "main")
+        (lib / "r.md").write_text("x\n")
+        self.git(lib, "add", "r.md")
+        self.git(lib, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "c")
+        self.git(lib, "worktree", "add", "-q", str(self.base / "projects/lib-rv-7"), "-b", "rv-7")
+        sep = self.base / "projects/solo"                        # --separate-git-dir: its own repo, not a worktree
+        sep.mkdir(parents=True)
+        (self.base / "worktrees").mkdir()
+        self.git(sep, "init", "-q", "--separate-git-dir", str(self.base / "worktrees/solo.git"))
+        self.assertFalse(B.is_linked_worktree(sep))
+        self.assertTrue(B.is_linked_worktree(self.base / "projects/lib-rv-7"))
+        self.git(lib, "worktree", "add", "-q", str(self.base / "projects/lib-wt "), "-b", "wt-space")
+        self.assertTrue(B.is_linked_worktree(self.base / "projects/lib-wt "))   # git keeps a trailing space
+        (self.base / "projects/notes-only").mkdir()
+        (self.base / "projects/stray").mkdir()
+        (self.base / "projects.json").write_text(json.dumps({"local_only": {"notes-only": "a report, no code",
+                                                                            "lib": "x", "gone": "y"},
+                                                             "projects": {"lib-rv-7": {"remote": None},
+                                                                          "gone": {"remote": None}}}))
+        r = self.ok_env("projects", "scan", "--base", str(self.base))
+        reg = json.loads((self.base / "projects.json").read_text())
+        self.assertIn("lib", reg["projects"], r.stdout)
+        self.assertIn("solo", reg["projects"], r.stdout)
+        self.assertNotIn("lib-rv-7", reg["projects"], r.stdout)
+        self.assertEqual(reg["local_only"], {"notes-only": "a report, no code", "lib": "x", "gone": "y"})
+        self.assertIn("notes-only: local only, no git (a report, no code)", r.stdout)
+        self.assertIn("stray: no git and not in projects.json", r.stdout)
+        self.assertNotIn("notes-only: no git and not", r.stdout)
+        self.assertNotIn("lib-rv-7", r.stdout)                  # an entry from an older scan is dropped too
+        self.assertIn('lib: listed under "local_only" but it is a git project', r.stdout)
+        self.assertNotIn("lib: local only, no git", r.stdout)
+        self.assertIn('gone: listed under "local_only" but projects/gone is gone', r.stdout)
+        (self.base / "projects.json").write_text(json.dumps({"local_only": ["notes-only"]}))
+        r = self.ok_env("projects", "scan", "--base", str(self.base))      # a wrong type: no crash, a clear line
+        self.assertIn('"local_only" must be a map', r.stdout)
+
+    def test_claude_memory_notes_go_to_git_but_secret_names_and_sessions_do_not(self):
+        """Claude Code's auto-memory (engines/claude*/projects/*/memory/*.md) is git-only; the rest of projects/ stays
+        denied, a secret-looking name still wins, and doctor accepts a tracked memory note."""
+        for rel, want in (("claude/projects/k/memory/MEMORY.md", "git"), ("claude-work/projects/k/memory/a.md", "git"),
+                          ("claude/projects/k/a.jsonl", "deny"), ("claude/projects/k/memory/sub/a.md", "deny"),
+                          ("claude/projects/k/memory/my-credentials.md", "deny"),
+                          ("codex/projects/k/memory/a.md", "deny"),
+                          ("claude/projects/.credentials-x/memory/a.md", "deny"),
+                          ("claude/projects/sessions/memory/a.md", "deny")):
+            self.assertEqual(B.engine_rule(rel), want, rel)
+        self.git(self.base, "init", "-q")
+        (self.base / ".gitignore").write_text(B.gitignore_layout() + "\n")
+        for probe, want in B.GIT_PROBES + (("engines/claude/projects/.credentials-x/memory/a.md", True),
+                                           ("engines/claude/projects/sessions/memory/a.md", True)):
+            r = subprocess.run(["git", "-C", str(self.base), "check-ignore", "-q", "--no-index", probe])
+            self.assertEqual(r.returncode == 0, want, probe)
+        self.assertIn(B.gitignore_layout() + "\n", (REPO / ".gitignore").read_text())   # the shipped copy too
+        note = self.base / "engines/claude/projects/-home-u/memory/MEMORY.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("- a note\n")
+        self.git(self.base, "add", str(note))
+        self.assertEqual([], [x for x in B.doctor_git(self.base) if "memory" in x[1]])
+
     def test_doctor_reports_outside_split_brain_and_unwired_dirs(self):
         (self.home / "repo1").mkdir()
         self.git(self.home / "repo1", "init", "-q")
@@ -4962,6 +5050,26 @@ class VaultTests(ToolHome):
         return subprocess.run(["git", "-C", str(self.base), "status", "--porcelain", "--ignored=no", "-uall"],
                               capture_output=True, text=True).stdout
 
+    def test_vault_expires_column_and_setter(self):
+        self.write(self.base, "data/app/x.token", "TOP-SECRET-9\n")
+        self.ok_env("vault", "add", "data/app/x.token", "--base", str(self.base))
+        page = lambda: (self.base / "wiki/secrets.md").read_text()
+        self.assertIn("| tool | path in the base | path in the vault | expires |", page())
+        self.assertRegex(page(), r"data/app/x\.token`.*\| not recorded \|")
+        self.ok_env("vault", "expires", "data/app/x.token", "2027-03-01", "--base", str(self.base))
+        self.assertRegex(page(), r"data/app/x\.token`.*\| 2027-03-01 \|")
+        self.assertNotIn("TOP-SECRET-9", page())
+        for bad in ("2027-13-01", "tomorrow", "2027-3-1"):
+            self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", bad, "--base", str(self.base)).returncode, 0, bad)
+        self.assertNotEqual(self.hb("vault", "expires", "data/nope", "2027-03-01", "--base", str(self.base)).returncode, 0)
+        self.assertIn("expires 2027-03-01", self.ok_env("vault", "list", "--base", str(self.base)).stdout)
+        for extra in (("--dry-run",), ("--undo",), ("--dry-run=true",), ("--bogus",)):
+            self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", "2027-04-01", *extra, "--base", str(self.base)).returncode, 0)
+        self.assertNotEqual(self.hb("vault", "expires", "data/app/x.token", "2027-04-01", "--clear", "--base", str(self.base)).returncode, 0)
+        self.assertRegex(page(), r"\| 2027-03-01 \|")
+        self.ok_env("vault", "expires", "data/app/x.token", "--clear", "--base", str(self.base))
+        self.assertRegex(page(), r"data/app/x\.token`.*\| not recorded \|")
+
     def test_vault_add_doctor_errors_and_vault_root(self):
         tok = self.write(self.base, "data/app/x.token", "SECRET-VALUE t\n")
         r = self.hb("doctor", "--base", str(self.base))
@@ -5050,6 +5158,109 @@ class VaultTests(ToolHome):
                                  "oauth-token", "team"]))
         r = self.ok_env("engine", "revault", "--base", str(self.base))      # nothing left: says so
         self.assertIn("nothing to do", r.stdout)
+
+    def test_revault_and_doctor_skip_a_fake_entry(self):
+        """A vault-gate switch puts a FAKE plain file where a vaulted secret was, on purpose; its vault.json entry has
+        "fake": true. revault must never copy it over the real vault file, and doctor/watch must not flag it."""
+        self.ok_env("engine", "vault", "w", "--base", str(self.base))
+        v = self.vault / "w/.credentials.json"
+        real = v.read_text()
+        cred = self.tool_rewrite("engines/w/.credentials.json", "FAKE-VALUE from the gate\n")
+        reg_path = self.base / B.VAULT_REG
+        reg = json.loads(reg_path.read_text())
+        reg["entries"]["engines/w/.credentials.json"]["fake"] = True
+        reg_path.write_text(json.dumps(reg))
+        self.assertNotIn("engines/w/.credentials.json", [p.relative_to(self.base).as_posix()
+                                                          for _, p in B.vault_found(self.base)])
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertNotIn("not in the vault: engines/w/.credentials.json", r.stdout)
+        r = self.ok_env("engine", "revault", "--all", "--base", str(self.base))
+        self.assertNotIn("re-vaulted: engines/w/.credentials.json", r.stdout)
+        self.assertFalse(cred.is_symlink())
+        self.assertEqual(cred.read_text(), "FAKE-VALUE from the gate\n")
+        self.assertEqual(v.read_text(), real)                                 # the real secret is untouched
+        r = self.hb("engine", "vault", "w", "--base", str(self.base))      # vault again: refused, flag kept
+        self.assertIn('refused engines/w/.credentials.json: its vault entry is marked "fake"', r.stdout + r.stderr)
+        self.assertEqual(v.read_text(), real)
+        self.assertTrue(json.loads(reg_path.read_text())["entries"]["engines/w/.credentials.json"].get("fake"))
+
+    def test_a_real_value_at_a_fake_path_is_reported_and_never_revaulted(self):
+        """fake=true alone skips nothing: when a login wrote a REAL secret over the gate fake, doctor reports an ERROR
+        and revault leaves both the file and the vault copy alone (vault audit 5, #4)."""
+        self.ok_env("engine", "vault", "w", "--base", str(self.base))
+        v = self.vault / "w/.credentials.json"
+        real = v.read_text()
+        cred = self.tool_rewrite("engines/w/.credentials.json",
+                                 json.dumps({"tokens": {"access_token": "SECRET-VALUE-a", "id_token": "x.fake"}}))
+        reg_path = self.base / B.VAULT_REG
+        reg = json.loads(reg_path.read_text())
+        reg["entries"]["engines/w/.credentials.json"]["fake"] = True
+        reg_path.write_text(json.dumps(reg))
+        self.assertIn("engines/w/.credentials.json", [p.relative_to(self.base).as_posix()
+                                                       for _, p in B.vault_found(self.base)])
+        r = self.hb("doctor", "--base", str(self.base))
+        self.assertRegex(r.stdout, r"ERROR.*REAL value at fake=true path engines/w/.credentials.json")
+        self.assertNotIn("SECRET-VALUE", r.stdout + r.stderr)
+        r = self.ok_env("engine", "revault", "--all", "--base", str(self.base))
+        self.assertIn("REAL value at fake=true path engines/w/.credentials.json", r.stdout)
+        self.assertNotIn("re-vaulted: engines/w/.credentials.json", r.stdout)
+        self.assertNotIn("SECRET-VALUE", r.stdout + r.stderr)
+        self.assertFalse(cred.is_symlink())
+        self.assertEqual(v.read_text(), real)                                 # the vault copy is untouched
+
+    def test_a_real_value_at_a_fake_path_outside_engines_is_reported(self):
+        f = self.base / "apps/tool/.env"
+        f.parent.mkdir(parents=True)
+        f.write_text("KEY=FAKE-1\n")
+        reg_path = self.base / B.VAULT_REG
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        reg = json.loads(reg_path.read_text()) if reg_path.exists() else {}
+        reg.setdefault("entries", {})["apps/tool/.env"] = {"vault": str(self.vault / "apps/.env"), "fake": True}
+        reg_path.write_text(json.dumps(reg))
+        self.assertEqual([r for r in B.vault_rows(self.base) if "apps/tool/.env" in r[1]], [])
+        f.write_text("KEY=SECRET-VALUE\n")
+        rows = [r for r in B.vault_rows(self.base) if "apps/tool/.env" in r[1]]
+        self.assertEqual([r[0] for r in rows], ["ERROR"])
+        self.assertNotIn("SECRET-VALUE", rows[0][1])
+
+    def test_is_gate_fake_reads_the_content(self):
+        d = self.base / "fk"
+        d.mkdir()
+        gate = {"OPENAI_API_KEY": None, "auth_mode": "chatgpt", "last_refresh": "2026-12-11T00:00:00Z",
+                "tokens": {"access_token": "a.fake", "id_token": "b.fake", "refresh_token": "vgrt.AbCdEfGhIjKl.1796996605." + "m" * 43,
+                           "account_id": "acct"}}
+        cases = (("a.json", json.dumps({"tokens": {"access_token": "a.fake", "id_token": "b.fake"}}), True),
+                 ("gate.json", json.dumps(gate), True),
+                 ("rt.json", json.dumps({**gate, "tokens": {**gate["tokens"], "refresh_token": "rt_real"}}), False),
+                 ("key.json", json.dumps({**gate, "OPENAI_API_KEY": "sk-real"}), False),
+                 ("extra.json", json.dumps({**gate, "other": "x"}), False),
+                 ("arr.json", json.dumps(["FAKE", "sk-real"]), False),
+                 ("deep.json", "[" * 100000 + '"FAKE", "sk-real"' + "]" * 100000, False),
+                 ("mode.json", json.dumps({**gate, "auth_mode": {"api_key": "sk-real"}}), False),
+                 ("vg.json", json.dumps({**gate, "tokens": {**gate["tokens"], "refresh_token": "vgrt.bad"}}), False),
+                 ("vg2.json", json.dumps({**gate, "tokens": {**gate["tokens"], "refresh_token": "vgrt.a.b.c"}}), False),
+                 ("dup.json", json.dumps(gate)[:-1] + ', "OPENAI_API_KEY": "sk-real", "OPENAI_API_KEY": null}', False),
+                 ("bom.json", "\ufeff" + '{"OPENAI_API_KEY": "sk-real", "auth_mode": "FAKE"}', False),
+                 ("bom.env", "\ufeffKEY=FAKE-1\n", False),
+                 ("vg3.json", json.dumps({**gate, "tokens": {**gate["tokens"], "refresh_token":
+                                                         gate["tokens"]["refresh_token"] + ".extra"}}), False),
+                 ("long.json", json.dumps({**gate, "last_refresh": "x" * 65}), False),
+                 ("colon.yml", "FAKE_MODE: sk-realsecret\n", False), ("colon2.yml", "api_key: FAKE-1\n", True),
+                 ("bigint.json", '{"auth_mode": "FAKE", "n": ' + "9" * 5000 + "}", False),
+                 ("h.env", "KEY=sk-real # was FAKE\n", False),
+                 ("b.json", json.dumps({"tokens": {"access_token": "real", "id_token": "b.fake"}}), False),
+                 ("c.json", json.dumps({"api_key": "x.fake"}), False),
+                 ("d.env", "# gate\nKEY=FAKE-1\nOTHER=FAKE-2\n", True),
+                 ("e.env", "KEY=FAKE-1\nOTHER=real\n", False),
+                 ("f.env", "", False), ("g.txt", "FAKE " + "x" * (B.GATE_FAKE_MAX + 1), False))
+        for name, text, want in cases:
+            (d / name).write_text(text)
+            self.assertEqual(B.is_gate_fake(d / name), want, name)
+        os.mkfifo(d / "pipe")                                         # never blocks, never a fake
+        self.assertFalse(B.is_gate_fake(d / "pipe"))
+        os.symlink(d / "a.json", d / "link.json")
+        self.assertFalse(B.is_gate_fake(d / "link.json"))
+        self.assertFalse(B.is_gate_fake(d / "missing.json"))
 
     def test_revault_never_leaves_the_path_missing(self):
         import threading
@@ -7098,6 +7309,24 @@ class Release174Tests(unittest.TestCase):
         self.assertEqual(B.prune_backups(self.base, self.home, now=now), [], "once a day")
         self.assertIn("next prune", B.prune_preview_row(self.base, self.home)[1])
 
+    def test_old_connect_backups_in_brain_go_but_the_newest_3_stay(self):
+        now = time.time()
+        bd = self.base / ".brain" / "backups"
+        bd.mkdir(parents=True)
+        for i, age in enumerate((100, 90, 80, 70, 5)):         # all but the last are older than 30 days
+            d = bd / f"connect-2026010{i}-000000-1"
+            d.mkdir(); (d / "f").write_text("x")
+            os.utime(d, (now - age * 86400,) * 2)
+        keepme = bd / "connect-20260100-000000-1"             # a live connection still points at the oldest one
+        (self.base / ".kits.json").write_text(json.dumps({"previous": ".brain/backups/connect-20260100-000000-1/x"}))
+        (bd / "weekly.json").write_text("{}")                  # other files there are never touched
+        os.utime(bd / "weekly.json", (now - 200 * 86400,) * 2)
+        gone = B.prune_backups(self.base, self.home, now=now)
+        self.assertEqual(sorted(pathlib.Path(g).name for g in gone), ["connect-20260101-000000-1"])
+        self.assertEqual(sorted(x.name for x in bd.iterdir() if x.name not in ("prune.json", "prune.log")),
+                         ["connect-20260100-000000-1", "connect-20260102-000000-1", "connect-20260103-000000-1",
+                          "connect-20260104-000000-1", "weekly.json"])
+
     def test_sessions_page_lists_titles_newest_first_without_transcript_text(self):
         pdir = self.home / ".claude" / "projects" / "-code-app"
         pdir.mkdir(parents=True)
@@ -7300,7 +7529,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.21")
+        self.assertEqual(B.RELEASE, re.search(r"^## v(\S+)", (REPO / "CHANGELOG.md").read_text(), re.M).group(1))
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8760,7 +8989,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.21")
+        self.assertEqual(B.RELEASE, re.search(r"^## v(\S+)", (REPO / "CHANGELOG.md").read_text(), re.M).group(1))
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8960,7 +9189,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.21")
+        self.assertEqual(B.RELEASE, re.search(r"^## v(\S+)", (REPO / "CHANGELOG.md").read_text(), re.M).group(1))
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
