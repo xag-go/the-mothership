@@ -1921,5 +1921,64 @@ class RealToolTests(Base):
         self.assertIn(str(self.base), out)
 
 
+class CiWorkflowTests(unittest.TestCase):
+    """The vendored Skeleton Base supports Python 3.12 (its 1.8.19 fix); its own CI workflow sits under components/,
+    where GitHub never runs it. So the Mothership's CI runs the vendored suite on 3.12 itself, in a step of its own.
+    The guard pins ci.yml EXACTLY (every character, comments too): any change, even one that would skip or soften
+    the 3.12 run (another job, if:, continue-on-error, an early exit, a setup-python input, text after a version),
+    fails here until this copy is updated on purpose."""
+
+    WORKFLOW = [
+        '# Tests on every pull request and on main. Main has no GitHub protection (owner 2026-12-11): it lands by `land push`,',
+        "# which runs the full public check first. CI tests the branch commit itself, not GitHub's merge commit (its author",
+        '# would fail the history test).',
+        'name: ci',
+        'on:',
+        '  pull_request:',
+        '  push:',
+        '    branches: [main]',
+        'permissions:',
+        '  contents: read',
+        'jobs:',
+        '  tests:',
+        '    name: tests',
+        '    runs-on: ubuntu-latest',
+        '    timeout-minutes: 45   # the full suite takes ~25 min on a GitHub runner',
+        '    steps:',
+        '      - uses: actions/checkout@v4',
+        '        with:',
+        '          ref: ${{ github.event.pull_request.head.sha || github.sha }}',
+        '          fetch-depth: 0',
+        '          persist-credentials: false',
+        '      - name: Keep only the commit under test (the history test reads every ref)',
+        '        run: |',
+        "          git for-each-ref --format='%(refname)' refs/remotes refs/tags | xargs -r -n1 git update-ref -d",
+        '      - uses: actions/setup-python@v5',
+        '        with:',
+        '          python-version: |',
+        '            3.12',
+        '            3.14',
+        '      - name: Git identity for the tests',
+        '        run: |',
+        '          git config --global user.name ci',
+        '          git config --global user.email ci@example.invalid',
+        "      - name: Full suite on Python 3.14, the server's Python",
+        '        run: python3.14 -m unittest -q',
+        "      # components/skeleton-base/.github is not run by GitHub (only the repo's own .github is): its suite runs here on",
+        '      # 3.12, the oldest Python users run, so its 3.12 fixes stay tested. A step of its own (an early exit in another',
+        "      # step's shell cannot skip it), run even when the full suite failed (both results show).",
+        '      - name: Vendored Skeleton Base suite on Python 3.12',
+        '        if: ${{ !cancelled() }}',
+        '        run: python3.12 -m unittest -q tests.test_mothership.ComponentSuiteTests.test_skeleton_base_suite_passes_from_vendored_copy',
+        '',
+    ]
+
+    def test_ci_runs_the_full_suite_on_314_and_the_vendored_skeleton_suite_on_312(self):
+        self.assertEqual((REPO / ".github/workflows/ci.yml").read_bytes(), "\n".join(self.WORKFLOW).encode("utf-8"))
+        self.assertIn("        run: python3.12 -m unittest -q tests.test_mothership.ComponentSuiteTests."
+                      "test_skeleton_base_suite_passes_from_vendored_copy", self.WORKFLOW)
+        self.assertIn("            3.12", self.WORKFLOW)
+
+
 if __name__ == "__main__":
     unittest.main()
