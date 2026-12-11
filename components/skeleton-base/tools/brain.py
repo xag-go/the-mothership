@@ -168,7 +168,7 @@ Everything in the base (engines/<tool>/, projects/<slug>/; never in the base's g
                                projects.json (tracked): remote, branch, worktrees; clone brings missing ones back
   projects prune --merged|--gone [--dry-run]
                                --merged: remove the worktrees (and branches) merged into origin's default branch,
-                               never one listed in progress/claims.md, with uncommitted changes or in use;
+                               never one claimed (progress/claims.md, claims_files), with uncommitted changes or in use;
                                --gone: drop the projects.json entries whose folder is gone
   engine relink [NAME] [--dry-run]
                                links inside an adopted tool folder that still point into its old home (a guard
@@ -222,6 +222,7 @@ import struct
 import subprocess
 import sys
 import time
+import types
 import urllib.parse
 
 
@@ -257,7 +258,7 @@ if sys.version_info < (3, 14):
     del _local_pathlib
 
 VERSION = "3"
-RELEASE = "1.8.23"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.24"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -3668,11 +3669,16 @@ def _file_items(base, dry_run, variant, quiet, items):
         return rep
     idx = PageIndex(base)
     pages = {}                                     # rel -> new text (written at the end)
+    orig, ops = {}, {}                             # rel -> text as read; rel -> the edits made, in order
 
     def page_text(r):
         if r not in pages:
-            pages[r] = read(base / r) or (unsorted_text(day) if r == UNSORTED else "")
+            pages[r] = orig[r] = read(base / r) or (unsorted_text(day) if r == UNSORTED else "")
         return pages[r]
+
+    def edit(r, fn):                               # filing only ever applies these edits; replayed at write time
+        ops.setdefault(r, []).append(fn)
+        pages[r] = fn(page_text(r))
 
     for p in todo:
         got = read_collected(p)
@@ -3729,11 +3735,11 @@ def _file_items(base, dry_run, variant, quiet, items):
                     touched.append(d["page"])
                 continue
             target = d["page"]
-            t = page_text(target)
             if d.get("update_of"):
                 old = d["update_of"]
-                t = "\n".join(f"- ~~{l[2:]}~~ (superseded {day})" if l.startswith("- ") and old in l and
-                              not l.startswith("- ~~") else l for l in t.split("\n"))
+                edit(target, lambda t, old=old: "\n".join(
+                    f"- ~~{l[2:]}~~ (superseded {day})" if l.startswith("- ") and old in l and not l.startswith("- ~~")
+                    else l for l in t.split("\n")))
                 rep["updates"] += 1
             link = os.path.relpath(base / rr, (base / target).parent).replace(os.sep, "/")
             extra = ""
@@ -3744,19 +3750,17 @@ def _file_items(base, dry_run, variant, quiet, items):
             if target == UNSORTED:
                 extra += f" ({d['why']})"
             line = f"- {day} {hdr['src']} {origin_id(hdr['origin'], d['entry'])}: {one_line(et)}{extra} ([raw]({link}))"
-            t = add_bullet(t, COLLECTED_H, line, COLLECTED_NOTE)
-            pages[target] = t
+            edit(target, lambda t, line=line: add_bullet(t, COLLECTED_H, line, COLLECTED_NOTE))
             idx.add_line(target, et)
             if any(f.startswith("conflict") for f in d["flags"]):
                 rep["conflicts"] += 1
-                u = page_text(UNSORTED)
                 sim_stem = pathlib.Path(sim).stem
                 ulink = os.path.relpath(base / rr, (base / UNSORTED).parent).replace(os.sep, "/")
                 sline = one_line(sent[0], 200) if sent else ""
                 cline = (f"- {day} [[{sim_stem}]]: new \"{one_line(et, 200)}\" vs page \"{sline}\" "
                          f"({d['flags'][0].split(' with ')[0]}; filed on [[{pathlib.Path(target).stem}]]) "
                          f"([raw]({ulink}))")
-                pages[UNSORTED] = add_bullet(u, CONFLICTS_H, cline)
+                edit(UNSORTED, lambda t, cline=cline: add_bullet(t, CONFLICTS_H, cline))
             if key:
                 filed["keys"][key] = nh
             rep["unsorted" if target == UNSORTED else "filed"] += 1
@@ -3767,6 +3771,13 @@ def _file_items(base, dry_run, variant, quiet, items):
                        "date": day, "by": "file"}
     if not dry_run:
         for r, t in pages.items():
+            if r not in ops:
+                continue
+            cur = read(base / r) or (unsorted_text(day) if r == UNSORTED else "")
+            if cur != orig[r]:                     # a session saved this page since we read it: keep its text and
+                t = cur                            # apply only our own edits on top (2026-12-11, never a lost update)
+                for fn in ops[r]:
+                    t = fn(t)
             atomic_write(base / r, t)
         atomic_write(base / FILED, json.dumps(filed, indent=1, sort_keys=True) + "\n")
         atomic_write(manifest_path(base), json.dumps(man, indent=2, sort_keys=True) + "\n")
@@ -4119,6 +4130,11 @@ def tidy_verify(base, job, snap0, texts0, lint0, log0):
     if job["page"] == UNSORTED and changed:
         build_index(base, quiet=True)                  # a new page needs its index line before lint
     texts1 = wiki_texts(base)
+    if job["page"] == UNSORTED:                        # every page it writes must cite the lines it used, or its
+        own = tidy_pages(job, texts0, texts1)          # commit would hold the inbox removal without the fact
+        for r in sorted(set(texts1) | set(texts0)):
+            if texts1.get(r) != texts0.get(r) and r not in own and r not in ("wiki/index.md", "wiki/log.md"):
+                probs.append(f"changed a page without citing this batch's raw/ files: {r}")
     for r, t in texts1.items():
         if texts0.get(r) == t or r in ("wiki/index.md", "wiki/log.md"):
             continue
@@ -4166,12 +4182,87 @@ def tidy_verify(base, job, snap0, texts0, lint0, log0):
     return probs
 
 
-def restore_wiki(base, texts0):
-    for r in set(wiki_texts(base)) - set(texts0):
-        (base / r).unlink()
-    for r, t in texts0.items():
-        if read(base / r) != t:
-            atomic_write(base / r, t)
+TIDY_PUTBACK = ".brain/backups/tidy-putback"
+
+
+def job_raws(job):
+    """The raw/inbox/collected/... files this tidy job's lines cite. tidy must add them to `sources:` of every page
+    it writes, and no session cites them: they mark tidy's own pages (2026-12-11)."""
+    return set().union(*[cited_raws(b) for b in (job.get("bullets") or []) + (job.get("conflicts") or [])])
+
+
+def tidy_pages(job, texts0, now):
+    """Pages this job wrote: its own page, plus (inbox job) changed pages whose frontmatter `sources:` cite one of
+    its raw files (tidy must add them there; prose that merely quotes a path does not count)."""
+    raws, out = job_raws(job), {job["page"]}
+    if job["page"] == UNSORTED and raws:
+        for r in set(now) | set(texts0):
+            if r != job["page"] and now.get(r) != texts0.get(r) and source_raws(now.get(r)) & raws:
+                out.add(r)
+    return out
+
+
+def source_raws(text):
+    """raw/inbox/collected/... paths in the frontmatter of TEXT (its `sources:`)."""
+    m = re.match(r"---\n(.*?)\n---", text or "", re.S)
+    if not m:
+        return set()
+    out, on = [], False
+    for line in m.group(1).splitlines():               # the `sources:` field only (inline or block list)
+        if line.lstrip().startswith("#") or not line.strip():
+            continue                                    # a YAML comment or blank line does not end the field
+        if not line.startswith((" ", "\t", "-")):
+            on = line.startswith("sources:")
+            line = line[len("sources:"):] if on else line
+        if on:
+            out.append(line.split(" #")[0])
+    return cited_raws("\n".join(out))
+
+
+def cited_raws(text):
+    """raw/inbox/collected/... paths named in TEXT as whole paths (not a longer name that starts the same)."""
+    return {m.group(1) for m in re.finditer(r"(raw/inbox/collected/[^)\s\]\[,'\"`]+?)(?=$|[)\s\],'\"`])",
+                                            text or "")}
+
+
+def restore_wiki(base, texts0, job):
+    """Put back ONLY what this tidy job wrote: its own page and the pages that newly cite its raw files. Another
+    session's edit of any other page, or a page it created meanwhile, is never touched (2026-12-11: the old
+    full-wiki restore erased other sessions' work). The text a put-back replaces is read again right before and
+    kept under .brain/backups/tidy-putback/<time>/ first. Returns (saved copies, other pages left as they are)."""
+    now = wiki_texts(base)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    mine = tidy_pages(job, texts0, now)
+    left = sorted(r for r in set(now) | set(texts0) if r not in mine and now.get(r) != texts0.get(r)
+                  and r not in ("wiki/index.md", "wiki/log.md"))
+    saved = []
+    for r in sorted(mine):
+        p = base / r
+        cur = read(p) if p.is_file() else None          # fresh: a session may have saved it a moment ago
+        if cur == texts0.get(r):
+            continue
+        if cur is not None:
+            keep = base / TIDY_PUTBACK / stamp / r
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            keep.write_text(cur, encoding="utf-8")
+            saved.append(rel(keep, base))
+        if r in texts0:
+            atomic_write(p, texts0[r])                  # also brings back a page the harness deleted
+        else:
+            p.unlink(missing_ok=True)
+    return saved, left
+
+
+def putback_note(base, page, saved, left):
+    """One agents.log line per put-back, so a session whose edit met a failed tidy run can find its text."""
+    if not (saved or left) or not (base / "progress").is_dir():
+        return
+    line = (f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M')} | tidy | put back {page}"
+            + (f"; the text it replaced is kept in {', '.join(saved)}" if saved else "")
+            + (f"; pages changed by someone else during the run were left as they are: {', '.join(left[:10])}"
+               if left else "") + "\n")
+    with open(base / "progress" / "agents.log", "a", encoding="utf-8") as f:
+        f.write(line)
 
 
 def drop_settled_conflicts(base, job):
@@ -4245,7 +4336,8 @@ def tidy_main(base, harness=None, model=None, dry_run=False, force=False, check_
             print(f"  {j['page']}: {len(j['bullets'])} line(s), {len(j['conflicts'])} conflict(s) -> {t} ({m})")
         return 0
     lock = wiki_lock(base, wait=True)
-    results, total_cost = [], 0.0
+    results, total_cost, mine = [], 0.0, set()
+    dirty0 = git_changed(base) if (base / ".git").exists() else set()   # other sessions' uncommitted work: not ours
     try:
         for j, t in plan:
             if j["page"] != UNSORTED:
@@ -4290,11 +4382,13 @@ def tidy_main(base, harness=None, model=None, dry_run=False, force=False, check_
                        "problems": probs[:5], "usage": use}
                 tidy_log(base, rec)
                 if probs:
-                    restore_wiki(base, texts0)
+                    saved, left = restore_wiki(base, texts0, j)
+                    putback_note(base, j["page"], saved, left)
                     if not quiet:
                         print(f"tidy: {j['page']} ({tt}, {m or 'default'}): put back: {'; '.join(probs[:3])}")
                     continue
                 drop_settled_conflicts(base, j)
+                mine |= tidy_pages(j, texts0, wiki_texts(base)) | ({UNSORTED} if j["conflicts"] else set())
                 if not quiet:
                     print(f"tidy: {j['page']} ({tt}, {m or 'default'}): ok, {len(j['bullets'])} line(s)")
                 results.append(rec)
@@ -4323,7 +4417,7 @@ def tidy_main(base, harness=None, model=None, dry_run=False, force=False, check_
             with open(lg, "a", encoding="utf-8") as f:
                 f.write(line)
         if ok and (base / ".git").exists():
-            tidy_commit(base, f"tidy: {len(ok)} page(s) merged by {row['name']}")
+            tidy_commit(base, f"tidy: {len(ok)} page(s) merged by {row['name']}", mine, dirty0)
     finally:
         lock.close()
     print(f"tidy: {len(ok)} page(s) merged, {len(results) - len(ok)} put back"
@@ -4331,17 +4425,140 @@ def tidy_main(base, harness=None, model=None, dry_run=False, force=False, check_
     return 0                    # a put-back page is handled (raw kept, retried next run): not a failed unit
 
 
-def tidy_commit(base, msg):
-    def git(*a):
-        return subprocess.run(["git", "-C", str(base), *a], capture_output=True, text=True)
-    paths = [p for p in ("wiki", "progress/agents.log", "maps/brain.canvas", "maps/brain.html") if (base / p).exists()]
-    for p in paths:
-        git("add", "-A", "--", p)
-    if git("diff", "--cached", "--quiet", "--", *paths).returncode == 0:
+def tidy_commit(base, msg, pages=(), dirty0=()):
+    """Commit ONLY the pages tidy merged (plus the generated index and map), never another session's work."""
+    return commit_only(base, list(pages) + ["wiki/index.md", "maps/brain.canvas", "maps/brain.html"], msg,
+                       "Skeleton Base tidy", "tidy@localhost", dirty0, together=[list(pages)])   # all or none   # agents.log: everyone appends, not ours
+
+
+# Files only the robots write: committed even when they were already changed before the robot's run (a leftover of
+# an earlier run). Every other file changed before the run is another session's unfinished work: never committed.
+ROBOT_OWNED = ("raw/inbox/collected/", ".brain/", "maps/", "wiki/index.md")
+
+
+def gitz(base, *a, env=None, inp=None):
+    """git for the robots' own commits: file names taken literally (no glob/pathspec magic), output decoded
+    without newline translation (a file name may hold \\r or \\n). Returns (returncode, stdout)."""
+    env = dict(env or os.environ, GIT_LITERAL_PATHSPECS="1")
+    r = subprocess.run(["git", "-C", str(base), *a], capture_output=True, env=env,
+                       input=None if inp is None else inp.encode("utf-8", "surrogateescape"))
+    return r.returncode, r.stdout.decode("utf-8", "surrogateescape")
+
+
+def git_changed(base, paths=()):
+    """Files (not folders) that differ from HEAD in the index or the worktree, new files included, ignored ones not.
+    None when git cannot tell (then a robot commits nothing: it cannot know whose work a file is)."""
+    rc, out = gitz(base, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", *paths)
+    if rc:
+        return None
+    return {e[3:] for e in out.split("\0") if len(e) > 3}
+
+
+INDEX_SYNC = ".brain/backups/index-sync"        # ignored by git: one file per unfinished index update
+
+
+def sync_index(base, old, new, files, tries=50, queue=True):
+    """After a robot commit: the shared index entries of FILES that still hold the OLD commit's version get the NEW
+    one (else git would show a staged revert); an entry a session staged differently is left alone. One read, one
+    write, retried while another git command holds index.lock."""
+    def tree_entries(rev):
+        if not rev:
+            return {}
+        out = gitz(base, "ls-tree", "-z", rev, "--", *files)[1]
+        return {e.split("\t", 1)[1]: (e.split()[0], e.split()[2]) for e in out.split("\0") if "\t" in e}
+    was, now = tree_entries(old), tree_entries(new)
+    for _ in range(tries):
+        out = gitz(base, "ls-files", "-s", "-z", "--", *files)[1]
+        cur = {e.split("\t", 1)[1]: (e.split()[0], e.split()[1]) for e in out.split("\0") if "\t" in e}
+        lines = []
+        for f in files:
+            if cur.get(f) != was.get(f):
+                continue                                # a session staged its own version: keep it
+            lines.append(f"{now[f][0]} {now[f][1]}\t{f}" if f in now else f"0 {'0' * 40}\t{f}")
+        if not lines:
+            return True
+        if gitz(base, "update-index", "-z", "--index-info", inp="\0".join(lines) + "\0")[0] == 0:   # any name
+            return True
+        time.sleep(0.1)                                 # index.lock held by another git command
+    if not queue:
         return False
-    who = [] if git("config", "user.email").stdout.strip() else \
-        ["-c", "user.name=Skeleton Base tidy", "-c", "user.email=tidy@localhost"]
-    return git(*who, "commit", "-q", "--no-verify", "-m", msg, "--", *paths).returncode == 0
+    (base / INDEX_SYNC).mkdir(parents=True, exist_ok=True)   # own file per commit: no shared read-modify-write
+    atomic_write(base / INDEX_SYNC / f"{time.time_ns()}-{new}.json",
+                 json.dumps({"old": old, "new": new, "files": files}) + "\n")
+    return False                                        # the next robot commit finishes it (pending_index_sync)
+
+
+def pending_index_sync(base):
+    """Finish index updates a busy index.lock stopped earlier, oldest first; keep the ones still failing."""
+    d = base / INDEX_SYNC
+    for f in sorted(d.glob("*.json")) if d.is_dir() else []:
+        try:
+            x = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if sync_index(base, x["old"], x["new"], x["files"], tries=10, queue=False):
+            f.unlink(missing_ok=True)                   # removed only once its update is done
+
+
+def commit_only(base, paths, msg, name, email, dirty0=(), guard=False, together=()):
+    """Commit exactly the changed files under PATHS that this robot wrote (2026-12-11, B2), without touching what
+    other sessions staged:
+    - never a file already changed before the robot's run (DIRTY0: another session's unfinished work) unless only
+      robots write it (ROBOT_OWNED); DIRTY0 None (git could not tell) = commit nothing;
+    - never a file another session has staged now (its index entry differs from HEAD);
+    - the commit is built in a private index (GIT_INDEX_FILE) from HEAD plus exactly these files, so the shared
+      index is never reset or re-staged; HEAD moves only if nobody moved it meanwhile (update-ref old value);
+      afterwards the shared index entry of a committed file is updated only if it still held the old HEAD entry.
+    GUARD: engines/ files the base guard refuses are left out (robot commits skip hooks). Returns the files."""
+    def git(*a, env=None, inp=None):
+        rc, out = gitz(base, *a, env=env, inp=inp)
+        return types.SimpleNamespace(returncode=rc, stdout=out)
+    if dirty0 is None:
+        return []
+    pending_index_sync(base)
+    changed = git_changed(base, [p for p in dict.fromkeys(paths) if p])
+    staged = git("diff", "--cached", "--name-only", "-z", "--no-renames")
+    if changed is None or staged.returncode:
+        return []
+    staged = set(staged.stdout.split("\0")) - {""}
+    files = sorted(f for f in changed if f not in staged and (f not in dirty0 or f.startswith(ROBOT_OWNED)))
+    for group in together:                              # all or none: e.g. a filed page and the bookkeeping saying so
+        if any(f in changed and f not in files for f in group):
+            files = [f for f in files if f not in group]
+    if not files:
+        return []
+    old = git("rev-parse", "-q", "--verify", "HEAD").stdout.strip()
+    tmp = pathlib.Path(git("rev-parse", "--absolute-git-dir").stdout.strip()) / f"index.robot-{os.getpid()}"
+    env = dict(os.environ, GIT_INDEX_FILE=str(tmp))
+    if not git("config", "user.email").stdout.strip():
+        env.update(GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email, GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
+    try:
+        git(*(["read-tree", old] if old else ["read-tree", "--empty"]), env=env)
+        for i in range(0, len(files), 200):
+            if git("add", "-A", "--", *files[i:i + 200], env=env).returncode:
+                return []                               # a file vanished meanwhile: no partial commit
+        eng = [f for f in files if f.startswith("engines/")]
+        if guard and any("\ufffd" in f or f != f.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+                         for f in eng):
+            return []                                   # a name the guard cannot report exactly: commit nothing
+        if guard and eng:
+            flagged = {f for f, why in staged_problems(base, eng, env=dict(env, GIT_LITERAL_PATHSPECS="1"))}
+            if flagged - set(eng):
+                return []                               # a flagged name we cannot match exactly: commit nothing
+            bad = flagged
+            for f in sorted(bad):                       # private index only: back to HEAD there
+                git("reset", "-q", "--", f, env=env)
+            files = [f for f in files if f not in bad]
+        tree = git("write-tree", env=env).stdout.strip()
+        if not tree or not files or (old and tree == git("rev-parse", f"{old}^{{tree}}").stdout.strip()):
+            return []
+        new = git("commit-tree", tree, *(["-p", old] if old else []), env=env, inp=msg + "\n").stdout.strip()
+        if not new or git("update-ref", "-m", f"commit: {msg}", "HEAD", new, old or "0" * 40).returncode:
+            return []                                   # HEAD moved meanwhile: try again next run
+        sync_index(base, old, new, files)
+        return files
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def tidy_kick(base, min_gap_s=3600):
@@ -9145,6 +9362,7 @@ def watch_once(base, commit=True, connect=True):
     out = {"new": 0}
     news = []
     gen_before = generated_state(base)
+    dirty0 = git_changed(base) if commit and (base / ".git").exists() else set()   # sessions' work: not ours
     if connect and is_connected(base):
         try:
             lg = autoconnect(base)
@@ -9232,7 +9450,7 @@ def watch_once(base, commit=True, connect=True):
             # the bookkeeping of already-known items (filed.json, manifest) is committed too, or a fresh clone
             # would see those raw files as NEW again
             out["commit"] = git_commit(base, msg, (touched + [FILED, ".brain/manifest.json"] if filed_any else [])
-                                       + [f"engines/{m}" for m in mirrored] + gen_changed)
+                                       + [f"engines/{m}" for m in mirrored] + gen_changed, dirty0)
     finally:
         if wl is not None:
             wl.close()
@@ -9271,22 +9489,33 @@ WATCH_COMMIT = ("raw/inbox/collected", "wiki/index.md", "maps/brain.canvas", "ma
                 ".brain/collector.json", WATCH_CFG, ".kits.json")
 
 
-def git_commit(base, msg, extra=()):
+def runs_only_change(base, r):
+    """True when the file differs from HEAD only in its "runs" list (the per-run log): the real state (hashes,
+    offsets) is the same, so it waits for the next commit that carries a real change (it is robot-owned)."""
+    try:
+        old = subprocess.run(["git", "-C", str(base), "show", f"HEAD:{r}"], capture_output=True, text=True)
+        if old.returncode:
+            return False
+        a, b = json.loads(old.stdout), json.loads(read(pathlib.Path(base) / r) or "")
+    except (OSError, ValueError):
+        return False
+    if not isinstance(a, dict) or not isinstance(b, dict) or a == b:
+        return False
+    a.pop("runs", None); b.pop("runs", None)
+    return a == b
+
+
+def git_commit(base, msg, extra=(), dirty0=()):
     """Commit only the files the pipeline writes, only if they changed. Never pushes."""
     def git(*a):
         return subprocess.run(["git", "-C", str(base), *a], capture_output=True, text=True)
-    paths = [p for p in dict.fromkeys(WATCH_COMMIT + tuple(extra)) if (base / p).exists()]
-    for p in paths:
-        git("add", "-A", "--", p)                         # an ignored path just fails, the others still go in
-    eng = [p for p in paths if p.startswith("engines/")]
-    if eng and shutil.which("git"):                                               # watch commits skip hooks: the guard runs here instead
-        for p, why in staged_problems(base, eng):
-            git("reset", "-q", "--", p)
-    if not paths or git("diff", "--cached", "--quiet", "--", *paths).returncode == 0:
-        return False
-    who = [] if git("config", "user.email").stdout.strip() else \
-        ["-c", "user.name=Skeleton Base watch", "-c", "user.email=watch@localhost"]
-    return git(*who, "commit", "-q", "--no-verify", "-m", msg, "--", *paths).returncode == 0
+    paths = [p for p in dict.fromkeys(WATCH_COMMIT + tuple(extra))]
+    if runs_only_change(base, ".brain/collector.json"):       # 2026-12-11: a run log alone is not worth a commit
+        paths.remove(".brain/collector.json")
+    pages = [p for p in extra if p.startswith("wiki/") and p != "wiki/index.md"]
+    group = [(pages + [FILED, ".brain/manifest.json"])] if FILED in extra and pages else []
+    return bool(commit_only(base, paths, msg, "Skeleton Base watch", "watch@localhost", dirty0, guard=True,
+                            together=group))
 
 
 # -- watch --add / --remove / --list / --discover
@@ -11870,7 +12099,53 @@ def vault_page(base):
     cur = read(p) or ""
     if cur.split("\n---\n", 1)[-1].strip() == body.strip():
         return False
-    write(p, f"---\ntitle: Secrets in the vault\nsources: [brain.py vault]\nupdated: {today()}\nscope: private\n---\n\n{body}")
+    return write_generated(base, VAULT_PAGE, f"---\ntitle: Secrets in the vault\nsources: [brain.py vault]\nupdated: {today()}\n"
+                                      f"scope: private\n---\n\n{body}")
+
+
+GENERATED_STATE = ".brain/backups/generated.json"
+
+
+def _no_updated(text):
+    return re.sub(r"(?m)^updated: .*\n", "", text or "")
+
+
+def write_generated(base, r, text):
+    """Write a generated page; if someone edited it since this tool last wrote it, their text is first kept in
+    .brain/backups/tidy-putback/<time>/ and named in progress/agents.log (2026-12-11: never a silent loss)."""
+    base, p = pathlib.Path(base), pathlib.Path(base) / r
+    try:
+        st = json.loads(read(base / GENERATED_STATE) or "{}")
+    except ValueError:
+        st = {}
+    kept, cur = set(), read(p)
+    for _ in range(5):                       # a save landing while we copy is copied too, then read again
+        ours = r not in st and _no_updated(cur) == _no_updated(text)   # written by an older release, before the state
+        if cur is not None and cur != text and not ours and sha(cur.encode()) != st.get(r) and \
+                sha(cur.encode()) not in kept:
+            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            keep = base / TIDY_PUTBACK / stamp / r
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            keep.write_text(cur, encoding="utf-8")
+            kept.add(sha(cur.encode()))
+            if (base / "progress").is_dir():
+                with open(base / "progress" / "agents.log", "a", encoding="utf-8") as f:
+                    f.write(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M')} | brain.py | rewrote generated {r}; the "
+                            f"text it replaced (edited by hand since) is kept in {rel(keep, base)}\n")
+        again = read(p)
+        if again == cur:
+            break
+        cur = again
+    else:                                    # still changing after 5 reads: someone is writing it now; skip this time
+        if (base / "progress").is_dir():
+            with open(base / "progress" / "agents.log", "a", encoding="utf-8") as f:
+                f.write(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M')} | brain.py | did not rewrite generated {r}: "
+                        f"it kept changing while read (a session is editing it); next run tries again\n")
+        return False
+    write(p, text)
+    st[r] = sha(text.encode())
+    (base / GENERATED_STATE).parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(base / GENERATED_STATE, json.dumps(st, sort_keys=True) + "\n")
     return True
 
 
@@ -12003,11 +12278,11 @@ def install_hook(d):
             ".git/hooks/pre-commit.local and run init again"]
 
 
-def staged_problems(base, paths=None):
+def staged_problems(base, paths=None, env=None):
     """[(path, why)] for staged changes that must not be committed. Never shows a secret's text."""
     base, bad = pathlib.Path(base), []
     r = subprocess.run(["git", "-C", str(base), "diff", "--cached", "--raw", "-z", "--no-renames",
-                        "--diff-filter=ACMRT", "--", *(paths or [])], capture_output=True)
+                        "--diff-filter=ACMRT", "--", *(paths or [])], capture_output=True, env=env)
     parts = r.stdout.decode("utf-8", "replace").split("\0")
     for meta, path in zip(parts[0::2], parts[1::2]):
         if not meta.startswith(":"):
@@ -14803,7 +15078,33 @@ def doctor_repos(base):
 
 def claimed(base, slug, name, branch, path):
     """True when progress/claims.md lists this worktree: by its path (also written with <repo>), or by its repo and
-    branch (lines: date | session | repo(s) | branch(es) | worktree | files)."""
+    branch (lines: date | session | repo(s) | branch(es) | worktree | files); or when a claims file named in
+    .brain/layout.json `claims_files` (a JSON list of {"worktree": PATH, ...}, e.g. a work board's notes) names
+    its folder (1.8.23)."""
+    try:
+        lay = read(pathlib.Path(base) / ".brain/layout.json")
+        d = json.loads(lay) if lay is not None else {}
+        extra = d.get("claims_files", [])
+    except (ValueError, AttributeError, OSError):       # also bad UTF-8 (UnicodeDecodeError is a ValueError)
+        return True                                     # an empty or broken layout file: keep every worktree
+    extra = [extra] if isinstance(extra, str) and extra else extra
+    if not isinstance(extra, list):                     # false, 0, {}, "" ...: cannot tell, keep every worktree
+        return True                                     # a claims_files value we cannot read: keep every worktree
+    real = os.path.realpath(str(path))
+    for cf in extra:
+        try:
+            txt = read(pathlib.Path(os.path.expanduser(str(cf))))
+            notes = json.loads(txt) if txt and txt.strip() else None
+        except (ValueError, OSError):                   # bad JSON, bad UTF-8, unreadable
+            notes = None
+        if not isinstance(notes, list):
+            return True                                 # missing, empty or unreadable claims: keep every worktree
+        try:
+            if any(isinstance(n, dict) and n.get("worktree") and os.path.realpath(str(n["worktree"])) == real
+                   for n in notes):
+                return True
+        except (ValueError, OSError, TypeError):
+            return True                                 # a claim we cannot read: keep every worktree
     relp = f"projects/.worktrees/{slug}/{name}"
     for line in (read(pathlib.Path(base) / "progress" / "claims.md") or "").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
@@ -14879,7 +15180,7 @@ def projects_prune(base, merged=False, gone=False, dry_run=False):
             name = pathlib.Path(p).name
             tag = f"projects/{d.name}: worktree {name} ({b})"
             if claimed(base, d.name, name, b, p):
-                log.append(f"{tag}: kept, progress/claims.md lists it (claimed)"); continue
+                log.append(f"{tag}: kept, a claim lists it (progress/claims.md or a claims file)"); continue
             if not pathlib.Path(p).is_dir():
                 log.append(f"{tag}: its folder is gone -> git -C projects/{d.name} worktree prune"); continue
             st = git_out("--no-optional-locks", "-C", p, "status", "--porcelain")

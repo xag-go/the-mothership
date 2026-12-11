@@ -2,6 +2,15 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.24 - 2026-12-11
+- tidy never erases another session's work. When a tidy run fails its checks, it puts back ONLY the pages it wrote (its page; for the inbox page, the pages whose `sources:` newly cite its raw files) and brings back its page if the harness deleted it. Before, it rewrote every wiki page to its snapshot and deleted every page created during the run, so another session's edit vanished silently. What it replaces is kept in `.brain/backups/tidy-putback/<time>/`, named in one `progress/agents.log` line.
+- tidy and watch commit only their own files (`commit_only`): exact files, never a file already changed before their run or staged by a session, built in a private git index (the shared index is never reset), HEAD moved only if nobody moved it; file names taken literally. tidy's pages commit all or none; a filed page and its bookkeeping too. Before, one tidy commit swept in 127 files of other sessions' work.
+- watch filing applies its lines on the page text read again right before writing, so a session's save in between is kept.
+- Tests: every temp dir of a test run lives in one folder (`~/.cache/work-tmp/skeleton-tests` when present), removed at exit, on SIGTERM/SIGHUP/SIGINT, and by the next run when its process is gone.
+- The vault page `wiki/secrets.md` is rewritten only after keeping a copy of any hand edit in `.brain/backups/tidy-putback/` (named in `progress/agents.log`); test runs use a per-user temp folder when `~/.cache/work-tmp` is missing.
+- watch makes no commit when the only change in `.brain/collector.json` is its runs list (the per-run log); the real collector state (hashes) is still committed with the next real change. Before: about 200 empty "watch: auto-connect" / "watch: generated pages" commits in 12 hours.
+- `projects prune --merged` (and doctor's merged-worktree hint) also keeps a worktree named in a claims file listed in `.brain/layout.json` `claims_files` (a JSON list of `{"worktree": PATH}`, e.g. a work board's notes). A missing, empty or unreadable claims file or layout keeps every worktree.
+
 ## v1.8.23 - 2026-12-11
 - A vault entry marked `"fake": true` is skipped only when the file there really is a vault-gate fake, judged by its content: a regular file up to 64 KiB (never a link, pipe or device) that is either a codex `auth.json` as the gate writes it (only its known keys, `tokens.access_token` and `tokens.id_token` end with `.fake`, `refresh_token` has the shape of the gate's own `vgrt.<id>.<issued>.<mac>` (only the gate can check its signature) or ends with `.fake`, no API key, no repeated key) or a text file whose every value contains `FAKE`. If a login wrote a REAL secret over the fake (anywhere in the base, `apps/` too), `doctor` reports an ERROR ("REAL value at fake=true path ...: move it out and rotate") and `revault` leaves it alone (never copies it over the vault). Before, the flag alone hid it.
 
