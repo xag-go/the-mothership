@@ -2,6 +2,16 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.8.20 - 2026-12-11
+
+- `lint` skips a superseded or archived page in its two page checks. A page whose frontmatter `status` is
+  `superseded` or `archived` gives no "duplicate facts on A and B" warning and no "over 30 KB: split it" warning.
+  A frozen old copy (for example a personal course copy superseded by the live course page) is history, not a live
+  fact, so it no longer gives false warnings. Every other check stays as it was; a live page warns as before.
+- The size check also skips a page whose frontmatter has a non-empty `size_ok:` reason (for example
+  `size_ok: PDF source, built as one document`). An empty `size_ok:` still warns.
+- `consolidate` and the weekly tidy list still see superseded/archived pages (only lint skips them).
+
 ## v1.8.19 - 2026-12-11
 
 - Python 3.12 fix: `brain.py` has a small `Path.exists` / `is_dir` shim at the top, so the tools run on Python 3.12

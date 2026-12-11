@@ -7184,6 +7184,32 @@ class Release174Tests(unittest.TestCase):
             B.lint(self.base)
         self.assertIn("over 30 KB", err.getvalue())
 
+    def test_lint_skips_superseded_big_page_in_size_check(self):
+        import io, contextlib
+        head = "---\ntitle: Big\nsources: [x]\nupdated: 2026-11-14\nscope: private\nstatus: {st}\n---\n\n# Big\n\n"
+        def lint_err(st):
+            (self.base / "wiki" / "projects" / "big.md").write_text(head.format(st=st) + ("word " * 7000) + "\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                B.lint(self.base)
+            return err.getvalue()
+        self.assertNotIn("over 30 KB", lint_err("superseded"))
+        self.assertNotIn("over 30 KB", lint_err("archived"))
+        self.assertIn("over 30 KB", lint_err("Archived"), "an invalid status value is not a frozen page")
+        self.assertIn("over 30 KB", lint_err("live"))
+
+    def test_lint_size_ok_reason_skips_size_check_empty_still_warns(self):
+        import io, contextlib
+        head = "---\ntitle: Big\nsources: [x]\nupdated: 2026-11-14\nscope: private\nsize_ok: {v}\n---\n\n# Big\n\n"
+        def lint_err(v):
+            (self.base / "wiki" / "projects" / "big.md").write_text(head.format(v=v) + ("word " * 7000) + "\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                B.lint(self.base)
+            return err.getvalue()
+        self.assertNotIn("over 30 KB", lint_err("PDF source, built as one document"))
+        self.assertIn("over 30 KB", lint_err(""))
+
     def test_init_does_not_create_empty_content_folders(self):
         d = self.tmp / "fresh"
         r = run(BRAIN, "init", d, "--frugal=no")
@@ -7274,7 +7300,7 @@ class Release177Tests(unittest.TestCase):
 
     # -- release
     def test_release_number_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.19")
+        self.assertEqual(B.RELEASE, "1.8.20")
         self.assertIn("## v1.8.4 - 2026-12-03", (REPO / "CHANGELOG.md").read_text())
         self.assertIn("## v1.8.0", (REPO / "CHANGELOG.md").read_text())
 
@@ -8734,7 +8760,7 @@ class NoDupTests(HomeBase):
         return mod
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.19")
+        self.assertEqual(B.RELEASE, "1.8.20")
         self.assertIn("## v1.8.5 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_agents_block_has_one_home_rule_and_one_change_log(self):
@@ -8791,6 +8817,38 @@ class NoDupTests(HomeBase):
         self.assertNotIn("gen.md", dups[0])
         self.assertIn("1 sentence(s), e.g. \"the owner pays the monthly hosting", dups[0])
         self.assertTrue(dups[0].startswith("warning:"))
+
+    def test_lint_skips_superseded_page_in_duplicate_check(self):
+        fact = "The owner pays the monthly hosting bill on the first working day of every single month."
+        live = PAGE.format(t="Live", s="x", b=f"{fact}\n\n[[old]]")
+        old = PAGE.format(t="Old", s="x", b=f"{fact}\n\n[[live]]").replace("scope: private\n", "scope: private\nstatus: superseded\n")
+        self.write(self.base, "wiki/projects/live.md", live)
+        self.write(self.base, "wiki/projects/old.md", old)
+        self.ok("index")
+        rc, err = self.lint_text()
+        self.assertFalse([l for l in err.splitlines() if "duplicate facts on" in l], err)
+        # the same pair without the status still warns
+        self.write(self.base, "wiki/projects/old.md", old.replace("status: superseded\n", ""))
+        self.ok("index")
+        rc, err = self.lint_text()
+        dups = [l for l in err.splitlines() if "duplicate facts on" in l]
+        self.assertEqual(len(dups), 1, err)
+        self.assertIn("wiki/projects/old.md", dups[0])
+        # archived is skipped the same way
+        self.write(self.base, "wiki/projects/old.md", old.replace("status: superseded\n", "status: archived\n"))
+        self.ok("index")
+        rc, err = self.lint_text()
+        self.assertFalse([l for l in err.splitlines() if "duplicate facts on" in l], err)
+        # a size_ok reason does not hide duplicate facts
+        self.write(self.base, "wiki/projects/old.md", old.replace("status: superseded\n", "size_ok: one PDF source\n"))
+        self.ok("index")
+        rc, err = self.lint_text()
+        self.assertEqual(len([l for l in err.splitlines() if "duplicate facts on" in l]), 1, err)
+        # consolidate (dup_pairs without skip_frozen) still sees the superseded page
+        (self.base / "wiki" / "projects" / "old.md").write_text(old)
+        texts = {p: p.read_text() for p in (self.base / "wiki" / "projects").glob("*.md")}
+        self.assertEqual(len(B.dup_pairs(self.base, texts)[0]), 1)
+        self.assertEqual(len(B.dup_pairs(self.base, texts, skip_frozen=True)[0]), 0)
 
     def test_lint_dup_output_is_capped_by_page_pair(self):
         names = [f"p{i}" for i in range(7)]  # 7 pages = 21 pairs, one shared sentence per pair
@@ -8902,7 +8960,7 @@ class Release187Tests(HomeBase):
         return [(l, t) for l, t in self.rows(d)]
 
     def test_release_and_changelog(self):
-        self.assertEqual(B.RELEASE, "1.8.19")
+        self.assertEqual(B.RELEASE, "1.8.20")
         self.assertIn("## v1.8.7 - 2026-12-06", (REPO / "CHANGELOG.md").read_text())
 
     def test_connect_rules_say_one_fact_one_page_and_facts_first(self):
