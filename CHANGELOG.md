@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.2.42 (2026-12-11)
+- Vendors Skeleton Base 1.8.23 (d541506), with 1.8.22: Claude Code's auto-memory notes (`engines/claude*/projects/*/memory/*.md`) are kept in the base's git (git only; secret-looking names still refused); `projects scan` skips linked worktrees and reads a `local_only` map; `watch` no longer commits when nothing real was connected; old connect backups are pruned; `wiki/secrets.md` has an "expires" column. 1.8.23: a vault entry marked `"fake": true` is skipped only when the file really is a vault-gate fake (content check); a real value there is an ERROR in doctor and is never re-vaulted. Frugal-Bridge unchanged.
+
 ## v1.2.41 (2026-12-11)
 - Vendors Skeleton Base 1.8.21 (6ff342c): the Python 3.12/3.13 fix of 1.8.19 is now local to `brain.py` (its own
   Path class), so importing `brain.py` no longer changes `pathlib.Path` for the whole program. Frugal-Bridge
