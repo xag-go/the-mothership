@@ -1741,9 +1741,9 @@ class OffsiteTests(Base):
             self.ms("offsite", "--no-vault")
         left = self.archives()
         self.assertIn(hand, left)
-        self.assertEqual(len([a for a in left if "-novault-" in a.name]), 2)
+        self.assertEqual(len([a for a in left if "+novault-" in a.name]), 2)
         self.assertEqual(len(left), 3)
-        self.assertIn("-novault-", (self.base / "wiki/sops/restore.md").read_text())
+        self.assertIn("+novault-", (self.base / "wiki/sops/restore.md").read_text())
 
     @unittest.skipIf(os.geteuid() == 0, "root reads every file")
     def test_a_copy_where_nothing_was_readable_fails_and_keeps_the_older_copies(self):
@@ -1802,7 +1802,7 @@ class OffsiteTests(Base):
         self.assertEqual(new_key.read_text(), new_key.read_text())
         self.assertEqual(self.key.read_text(), old_key)
         dest = self.tmp / "r"
-        self.ms("offsite", "--restore", [a for a in self.archives() if "-novault-" in a.name][-1], "--to", dest)
+        self.ms("offsite", "--restore", [a for a in self.archives() if "+novault-" in a.name][-1], "--to", dest)
         self.assertTrue(readme.is_file())
 
     @unittest.skipIf(os.geteuid() == 0, "root reads every file")
@@ -1857,10 +1857,10 @@ class OffsiteTests(Base):
         spec = importlib.util.spec_from_file_location("ms_install_nv", REPO / "install.py")
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
-        self.assertTrue(m.is_novault("offsite-b-novault-20261212-010101.tar.gz.enc"))
-        self.assertFalse(m.is_novault("offsite-my-novault-base-20261212-010101.tar.gz.enc"))
-        self.assertFalse(m.is_novault("offsite-my-novault-20261212-010101.tar.gz.enc", "my-novault"))
-        self.assertTrue(m.is_novault("offsite-my-novault-novault-20261212-010101.tar.gz.enc", "my-novault"))
+        self.assertTrue(m.is_novault("offsite-b+novault-20261212-010101.tar.gz.enc"))
+        self.assertFalse(m.is_novault("offsite-my+novault-base-20261212-010101.tar.gz.enc"))
+        self.assertFalse(m.is_novault("offsite-my+novault-20261212-010101.tar.gz.enc", "my+novault"))
+        self.assertTrue(m.is_novault("offsite-my+novault-novault-20261212-010101.tar.gz.enc", "my+novault"))
         # a newest backup that holds only the vault: nothing useful, so no copy replaces the older ones
         self.ms("offsite")
         good = self.archives()
@@ -1909,6 +1909,23 @@ class OffsiteTests(Base):
         self.assertEqual((dest / "backups/base-brain-backups/connect-new/settings.json").read_text(), "NEW")
         self.assertNotIn("WARN", out)
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_a_hard_linked_file_is_skipped_and_listed_when_the_vault_cannot_be_checked(self):
+        self.ms("--yes")
+        self.fill()
+        b = self.base / ".brain/backups/connect-new"
+        os.link(self.vault / "claude/.credentials.json", b / "hard.json")
+        os.chmod(self.vault, 0)                               # the user of the daily unit cannot even list the vault
+        try:
+            out = self.ms("offsite", "--no-vault")
+        finally:
+            os.chmod(self.vault, 0o700)
+        self.assertIn("hard.json: has several links and the vault cannot be checked: skipped", out)
+        dest = self.tmp / "r"
+        self.ms("offsite", "--restore", self.archives()[0], "--to", dest)
+        self.assertNotIn(VAULT_TEXT, self.scan(dest))
+        self.assertEqual((dest / "backups/base-brain-backups/connect-new/settings.json").read_text(), "NEW")
+
     def test_retention_is_per_base_and_never_deletes_the_copy_just_written(self):
         self.ms("--yes")
         self.fill()
@@ -1925,13 +1942,13 @@ class OffsiteTests(Base):
         mine = [a for a in self.archives() if "skeleton-base-home" in a.name]
         self.assertEqual(len(mine), 2)                        # the hand copy with the vault is kept beside the daily one
         self.assertIn("Kept in the folder: 1 of at most 1", self.ms("offsite", "--no-vault", "--keep", 1))
-        self.assertEqual(len([x for x in self.archives() if "-novault-" not in x.name and "another" not in x.name]), 1)
+        self.assertEqual(len([x for x in self.archives() if "+novault-" not in x.name and "another" not in x.name]), 1)
         future = self.off / "offsite-skeleton-base-home-20990101-000000.tar.gz.enc"
         future.write_bytes(b"x")
         os.utime(future, (4102444800, 4102444800))            # an older copy with a mtime in the future
         out = self.ms("offsite", "--no-vault", "--keep", 1)
         self.assertIn("off-site copy:", out)
-        newest = [a for a in self.archives() if "-novault-" in a.name]
+        newest = [a for a in self.archives() if "+novault-" in a.name]
         self.assertTrue(newest)
         cfg = json.loads((self.home / ".local/share/the-mothership/offsite.json").read_text())
         self.assertTrue((self.off / cfg["last"]["archive"]).is_file())
@@ -1966,8 +1983,8 @@ class OffsiteTests(Base):
         self.fill()
         self.ms("offsite")                                    # the normal key
         self.ms("offsite", "--no-vault")                      # makes the no-vault key too
-        a = [x for x in self.archives() if "-novault-" not in x.name][0]
-        fake = a.with_name(a.name.replace("skeleton-base-home-", "skeleton-base-home-novault-", 1))
+        a = [x for x in self.archives() if "+novault-" not in x.name][0]
+        fake = a.with_name(a.name.replace("skeleton-base-home-", "skeleton-base-home+novault-", 1))
         a.rename(fake)
         (a.with_name(a.name + ".sha256")).rename(fake.with_name(fake.name + ".sha256"))   # a legacy copy of a base that is called ...-novault
         dest = self.tmp / "r"

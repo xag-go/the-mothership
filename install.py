@@ -655,11 +655,11 @@ def offsite_cfg():
 
 
 def is_novault(name, base=None):
-    """True for an archive made with --no-vault (its name has -novault- right before the date). `base` (the base
-    folder's name) keeps a base that is itself called x-novault from making every copy of it look like one."""
+    """True for an archive made with --no-vault (its name has +novault- right before the date). `base` (the base
+    folder's name) keeps a base that is itself called x+novault from making every copy of it look like one."""
     if base and re.match(rf"offsite-{re.escape(str(base))}-\d{{8}}-\d{{6}}", str(name)):
         return False
-    return bool(re.search(r"-novault-\d{8}-\d{6}(?:-\d+)?\.tar\.gz\.(enc|age)$", str(name)))
+    return bool(re.search(r"\+novault-\d{8}-\d{6}(?:-\d+)?\.tar\.gz\.(enc|age)$", str(name)))
 
 
 def offsite_archives(d):
@@ -788,16 +788,19 @@ def tar_add(tar, src, arc, names, errors, exclude=()):
         """True when pth is a hard link of a file in an excluded folder (same device and inode). Only files with more
         than one link are asked; the excluded folder is stat'ed (never opened) once, and only when it can be."""
         if not vino:
-            seen = set()
+            seen, blind = set(), []
             for x in exclude:
-                for cur, _d, fs in os.walk(x, onerror=lambda e: None):
+                for cur, _d, fs in os.walk(x, onerror=lambda e: blind.append(e)):
                     for f in fs:
                         try:
                             q = os.lstat(os.path.join(cur, f))
                         except OSError:
                             continue
                         seen.add((q.st_dev, q.st_ino))
-            vino.append(seen)
+            vino.append(None if blind else seen)         # the vault cannot be walked: no hard link can be cleared
+        if vino[0] is None:
+            errors.append(f"{pth}: has several links and the vault cannot be checked: skipped")
+            return True
         try:
             q = os.lstat(pth)
         except OSError:
@@ -1071,7 +1074,7 @@ scope: private
 
 What exists outside this machine: one encrypted archive per day in `{d}` (shared with another machine), made by
 `install.py offsite`. It holds the vault (`{v}`), the base's registry files and the newest entry of each backup
-folder. It does not hold the base itself: the notes are synced and in git. An archive whose name has `-novault-`
+folder. It does not hold the base itself: the notes are synced and in git. An archive whose name has `+novault-`
 (the daily copy) holds no vault: take the vault from the newest archive without it, or from your own vault backup.
 
 You need: one archive (`offsite-*.tar.gz.{'age' if cipher == 'age' else 'enc'}`) and the passphrase file (here: `{key}`; your copy
@@ -1086,7 +1089,7 @@ is in your password manager or on the other machine, outside the shared folder).
    Without The Mothership: `mkdir -p ~/restore && cd ~ && {decrypt_line(cipher, 'KEYFILE', 'ARCHIVE', 'restore')}`
    ({'needs `age`' if cipher == 'age' else 'needs OpenSSL 1.1.1+ or LibreSSL 3.1+'}).
 3. Read `~/restore/MANIFEST.txt`: what is in the archive and what was left out.
-4. The vault (only in an archive made without `--no-vault`, a name without `-novault-`): `mv ~/restore/vault {v}` and
+4. The vault (only in an archive made without `--no-vault`, a name without `+novault-`): `mv ~/restore/vault {v}` and
    `chmod 700 {v}` (only when no vault is there; never over a live one).
 5. The base: clone it from its git remote, or let the sync bring the notes back, into `{base}`.
 6. The products: get The Mothership and run `python3 install.py --base {base} --yes`.
@@ -1781,7 +1784,7 @@ class Mothership:
                         f"nothing to copy: no vault at {vault_root(base)} and no backup folder with an entry")
                        + "".join(f"\n  - left out: {x}" for x in left_out))
         nv = bool(self.a.no_vault)
-        out, n, errors = offsite_build(items, left_out, d, base.name + ("-novault" if nv else ""), cipher, key,
+        out, n, errors = offsite_build(items, left_out, d, base.name + ("+novault" if nv else ""), cipher, key,
                                        exclude=(vault_root(base),) if nv else ())
         changed = [x for x in errors if x.endswith("changed while it was read")]
         errors = [x for x in errors if x not in changed]
@@ -1794,11 +1797,11 @@ class Mothership:
                 self.say(f"  ! skipped: {x}")
             raise Fail(f"no file of the backups could be copied ({len(errors)} unreadable, listed above; or they hold "
                        "nothing but the vault); the archive was removed and older copies were kept")
-        mine_re = re.compile(rf"^offsite-{re.escape(base.name)}(?:-novault)?-\d{{8}}-\d{{6}}(?:-\d+)?\.tar\.gz\.(enc|age)$")
+        mine_re = re.compile(rf"^offsite-{re.escape(base.name)}(?:\+novault)?-\d{{8}}-\d{{6}}(?:-\d+)?\.tar\.gz\.(enc|age)$")
         # only this base's copies of the same kind (with or without the vault) are counted and pruned: daily
         # no-vault copies never push out a copy that holds the vault, and other bases' copies are never touched
         arcs = [a for a in offsite_archives(d) if mine_re.match(a.name) and is_novault(a.name, base.name) == nv]
-        for old in arcs[:-keep]:
+        for old in ([] if changed else arcs[:-keep]):      # a copy with a file that changed while read replaces nothing
             if old == out:                              # never the copy just written, whatever the file times say
                 continue
             old.unlink()
