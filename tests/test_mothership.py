@@ -1927,6 +1927,37 @@ class OffsiteTests(Base):
         self.assertNotIn(VAULT_TEXT, self.scan(dest))
         self.assertEqual((dest / "backups/base-brain-backups/connect-new/settings.json").read_text(), "NEW")
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_a_vault_folder_that_lists_but_cannot_stat_still_keeps_hard_links_out(self):
+        self.ms("--yes")
+        self.fill()
+        b = self.base / ".brain/backups/connect-new"
+        os.link(self.vault / "claude/.credentials.json", b / "hard.json")
+        os.chmod(self.vault / "claude", 0o400)                # names can be read, the files cannot be stat'ed
+        try:
+            out = self.ms("offsite", "--no-vault")
+        finally:
+            os.chmod(self.vault / "claude", 0o700)
+        self.assertIn("hard.json: has several links and the vault cannot be checked: skipped", out)
+        dest = self.tmp / "r"
+        self.ms("offsite", "--restore", self.archives()[0], "--to", dest)
+        self.assertNotIn(VAULT_TEXT, self.scan(dest))
+
+    def test_no_vault_at_all_and_hard_linked_backups_still_make_a_copy(self):
+        self.ms("--yes")
+        self.fill()
+        shutil.move(str(self.vault), str(self.tmp / "vault-away"))
+        try:
+            b = self.base / ".brain/backups/connect-new"
+            os.link(b / "settings.json", self.tmp / "settings-snapshot.json")   # like `cp -al` snapshots
+            out = self.ms("offsite", "--no-vault")
+        finally:
+            shutil.move(str(self.tmp / "vault-away"), str(self.vault))
+        self.assertNotIn("cannot be checked", out)
+        dest = self.tmp / "r"
+        self.ms("offsite", "--restore", self.archives()[0], "--to", dest)
+        self.assertEqual((dest / "backups/base-brain-backups/connect-new/settings.json").read_text(), "NEW")
+
     def test_retention_is_per_base_and_never_deletes_the_copy_just_written(self):
         self.ms("--yes")
         self.fill()

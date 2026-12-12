@@ -797,11 +797,16 @@ def tar_add(tar, src, arc, names, errors, exclude=()):
         if not vino:
             seen, blind = set(), []
             for x in exclude:
+                if not os.path.lexists(x):               # no vault: no file of it can be linked anywhere
+                    continue
                 for cur, _d, fs in os.walk(x, onerror=lambda e: blind.append(e)):
                     for f in fs:
                         try:
                             q = os.lstat(os.path.join(cur, f))
-                        except OSError:
+                        except FileNotFoundError:        # removed meanwhile: it is no longer a vault file
+                            continue
+                        except OSError as e:             # listed but not stat'ed: its inode is unknown
+                            blind.append(e)
                             continue
                         seen.add((q.st_dev, q.st_ino))
             vino.append(None if blind else seen)         # the vault cannot be walked: no hard link can be cleared
