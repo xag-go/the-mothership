@@ -1640,6 +1640,260 @@ class OffsiteTests(Base):
         self.assertEqual(json.loads((dest / "vault/claude/.credentials.json").read_text())["value"], VAULT_TEXT)
         self.assertIn("cannot be used with openssl", self.ms("offsite", "--cipher", "openssl", rc=2))
 
+    def test_no_vault_leaves_the_vault_out_and_never_reads_it(self):
+        self.ms("--yes")
+        self.fill()
+        os.chmod(self.vault, 0)                              # the user that runs the unit cannot read the vault at all
+        try:
+            out = self.ms("offsite", "--no-vault")
+        finally:
+            os.chmod(self.vault, 0o700)
+        self.assertNotIn("+ vault", out)
+        self.assertIn("left out: vault: left out on purpose (--no-vault)", out)
+        self.assertNotIn("WARN", out)
+        cfg = json.loads((self.home / ".local/share/the-mothership/offsite.json").read_text())
+        self.assertTrue(cfg["last"]["no_vault"])
+        self.assertEqual(cfg["last"]["skipped"], 0)
+        dest = self.tmp / "r"
+        out = self.ms("offsite", "--restore", self.archives()[0], "--to", dest)    # restore of an archive without a vault
+        self.assertFalse((dest / "vault").exists())
+        self.assertNotIn("the vault:", out)
+        self.assertEqual((dest / "backups/base-brain-backups/connect-new/settings.json").read_text(), "NEW")
+        self.assertIn("--no-vault", (dest / "MANIFEST.txt").read_text())
+        self.assertNotIn(VAULT_TEXT, "".join(f.read_text(errors="replace") for f in dest.rglob("*")
+                                             if f.is_file() and not f.is_symlink()))
+        self.assertFalse(json.loads((self.home / ".local/share/the-mothership/offsite.json").read_text())["last"]
+                         .get("unreadable"))
+
+    def test_no_vault_with_no_backup_has_nothing_to_copy(self):
+        self.ms("--yes")
+        (self.vault / "claude").mkdir(parents=True)
+        for d in (self.base / ".brain/backups", self.base / ".frugal-bridge/backup", self.base / ".base-folder/backup",
+                  self.home / ".frugal-bridge/backup"):
+            if d.is_dir():
+                shutil.rmtree(d)
+        out = self.ms("offsite", "--no-vault", rc=2)
+        self.assertIn("nothing to copy: no backup folder with an entry", out)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_unreadable_file_is_skipped_and_listed_and_the_run_succeeds(self):
+        self.ms("--yes")
+        self.fill()
+        bad = self.base / ".brain/backups/connect-new/secret.txt"
+        bad.write_text("HIDDEN")
+        os.chmod(bad, 0)
+        badvault = self.vault / "claude/locked.json"
+        badvault.write_text("LOCKED")
+        os.chmod(badvault, 0)
+        try:
+            out = self.ms("offsite")                                  # rc 0: the archive was written and read back
+        finally:
+            os.chmod(bad, 0o600)
+            os.chmod(badvault, 0o600)
+        self.assertIn("WARN off-site copy: 2 file(s) could not be read and were skipped", out)
+        self.assertIn(f"! skipped: {bad}: ", out)
+        self.assertIn(f"! skipped: {badvault}: ", out)
+        self.assertIn("Permission denied", out)
+        cfg = json.loads((self.home / ".local/share/the-mothership/offsite.json").read_text())
+        self.assertEqual(cfg["last"]["skipped"], 2)
+        self.assertEqual(len(cfg["last"]["unreadable"]), 2)
+        dest = self.tmp / "r"
+        self.ms("offsite", "--restore", self.archives()[0], "--to", dest)
+        self.assertFalse((dest / "backups/base-brain-backups/connect-new/secret.txt").exists())
+        self.assertFalse((dest / "vault/claude/locked.json").exists())
+        self.assertEqual((dest / "backups/base-brain-backups/connect-new/settings.json").read_text(), "NEW")   # the newest backups as before
+        self.assertEqual(json.loads((dest / "vault/claude/.credentials.json").read_text())["value"], VAULT_TEXT)
+
+    def test_the_unit_always_passes_no_vault_and_the_cli_default_keeps_the_vault(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ms_install_unit", REPO / "install.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        text = m.own_unit_texts("/b", "/p")["the-mothership-offsite.service"]
+        self.assertIn("ExecStart=/usr/bin/env python3 /p/install.py offsite --base /b --no-vault\n", text)
+        self.ms("--yes")
+        self.fill()
+        self.assertIn("+ vault  <-", self.ms("offsite"))
+
+    def test_no_vault_also_skips_a_vault_that_sits_inside_a_backup_folder(self):
+        self.ms("--yes")
+        self.fill()
+        inner = self.base / ".brain/backups/connect-new/inner-vault"
+        inner.mkdir()
+        (inner / "s.json").write_text("SENTINEL-INNER-VAULT")
+        eng = self.base / "engines.json"
+        cfg = json.loads(eng.read_text()) if eng.is_file() else {}
+        cfg["vault"] = str(inner)
+        eng.write_text(json.dumps(cfg))
+        self.ms("offsite", "--no-vault")
+        dest = self.tmp / "r"
+        self.ms("offsite", "--restore", self.archives()[0], "--to", dest)
+        self.assertFalse((dest / "backups/base-brain-backups/connect-new/inner-vault").exists())
+        self.assertEqual((dest / "backups/base-brain-backups/connect-new/settings.json").read_text(), "NEW")
+
+    def test_daily_no_vault_copies_never_rotate_out_the_last_copy_that_holds_the_vault(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite", "--keep", 2)                      # by hand: holds the vault
+        hand = self.archives()[0]
+        os.utime(hand, (1000, 1000))
+        for _ in range(4):
+            self.ms("offsite", "--no-vault")
+        left = self.archives()
+        self.assertIn(hand, left)
+        self.assertEqual(len([a for a in left if "-novault-" in a.name]), 2)
+        self.assertEqual(len(left), 3)
+        self.assertIn("-novault-", (self.base / "wiki/sops/restore.md").read_text())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_a_copy_where_nothing_was_readable_fails_and_keeps_the_older_copies(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite")
+        good = self.archives()
+        for d in (self.base / ".frugal-bridge/backup", self.base / ".base-folder/backup", self.home / ".frugal-bridge/backup"):
+            if d.is_dir():
+                shutil.rmtree(d)
+        (self.home / "skeleton-base-backups/whole-base.tar.gz").unlink()
+        locked = self.base / ".brain/backups/connect-new/settings.json"
+        os.chmod(locked, 0)
+        try:
+            out = self.ms("offsite", "--no-vault", rc=2)
+        finally:
+            os.chmod(locked, 0o600)
+        self.assertIn("no file of the backups could be copied", out)
+        self.assertEqual(self.archives(), good)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_check_and_status_show_that_the_last_copy_skipped_files(self):
+        self.ms("--yes")
+        self.fill()
+        bad = self.base / ".brain/backups/connect-new/secret.txt"
+        bad.write_text("x")
+        os.chmod(bad, 0)
+        try:
+            self.ms("offsite")
+        finally:
+            os.chmod(bad, 0o600)
+        self.assertIn("WARN off-site copy: the last copy skipped 1 unreadable file(s)", self.ms("check"))
+        self.assertIn("last copy skipped 1 unreadable file(s)", self.ms("status"))
+        self.ms("offsite")
+        self.assertNotIn("WARN off-site", self.ms("check"))
+
+    def test_no_vault_makes_its_own_key_and_leaves_the_old_key_and_readme_files_alone(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite")                                   # the older way: the old key, a vault inside
+        old_key = self.key.read_text()
+        readme = self.off / "README.txt"
+        readme.write_text("moved to the root-only place")
+        new_key = self.home / ".config/the-mothership/offsite-novault.key"
+        self.assertFalse(new_key.exists())
+        out = self.ms("offsite", "--no-vault", "--keep", 1)
+        self.assertEqual(self.key.read_text(), old_key)      # the old path: not read for this copy, not changed
+        self.assertTrue(new_key.is_file())
+        self.assertEqual(new_key.stat().st_mode & 0o777, 0o600)
+        self.assertIn(f"passphrase file created: {new_key}", out)
+        self.assertEqual(readme.read_text(), "moved to the root-only place")
+        cfg = json.loads((self.home / ".local/share/the-mothership/offsite.json").read_text())
+        self.assertEqual(cfg["novault_key"], str(new_key))
+        self.assertEqual(cfg["key"], str(self.key))             # a hand-made copy later still uses the old key
+        self.ms("offsite", "--no-vault", "--keep", 1)        # the next daily run keeps using the new key
+        self.assertEqual(new_key.read_text(), new_key.read_text())
+        self.assertEqual(self.key.read_text(), old_key)
+        dest = self.tmp / "r"
+        self.ms("offsite", "--restore", [a for a in self.archives() if "-novault-" in a.name][-1], "--to", dest)
+        self.assertTrue(readme.is_file())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_a_key_that_exists_but_cannot_be_read_is_a_clear_error_and_untouched(self):
+        self.ms("--yes")
+        self.fill()
+        locked = self.home / "locked.key"
+        locked.write_text("secret-words-123\n")
+        os.chmod(locked, 0)
+        try:
+            out = self.ms("offsite", "--no-vault", "--passphrase-file", locked, rc=2)
+            self.assertIn("exists but cannot be read", out)
+            self.assertNotIn("Traceback", out)
+            self.assertFalse(self.off.exists() and self.archives())
+            self.ms("offsite")                               # the old default key made here
+            os.chmod(self.key, 0)                            # ... then it moved away from this user
+            out = self.ms("offsite", rc=2)
+            self.assertIn("exists but cannot be read", out)
+            self.assertNotIn("Traceback", out)
+            out = self.ms("offsite", "--no-vault")           # a no-vault copy does not need it: a fresh key, new path
+            self.assertIn("passphrase file created", out)
+        finally:
+            os.chmod(locked, 0o600)
+            os.chmod(self.key, 0o600)
+        self.assertEqual(locked.read_text(), "secret-words-123\n")
+
+    def test_a_last_copy_that_no_longer_exists_is_no_last_copy(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite")
+        cfgp = self.home / ".local/share/the-mothership/offsite.json"
+        cfg = json.loads(cfgp.read_text())
+        cfg["last"].update({"archive": "offsite-gone-20200101-000000.tar.gz.enc", "skipped": 3})
+        cfgp.write_text(json.dumps(cfg))
+        out = self.ms("check")                               # the real archive is there and fresh: no warning, no crash
+        self.assertNotIn("skipped 3", out)
+        self.assertNotIn("skipped 3", self.ms("status"))
+        for a in self.archives():
+            a.unlink()
+        self.assertIn("WARN off-site copy: no archive in", self.ms("check"))
+        cfg["last"] = "garbage"
+        cfgp.write_text(json.dumps(cfg))
+        self.assertIn("WARN off-site copy: no archive in", self.ms("check"))
+        self.assertIn("off-site copy:", self.ms("status"))
+        self.ms("offsite")                                   # and a new copy is made without a failure
+        self.assertEqual(len(self.archives()), 1)
+
+    def test_a_base_named_novault_and_a_vault_only_backup_and_the_cap(self):
+        self.ms("--yes")
+        self.fill()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ms_install_nv", REPO / "install.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        self.assertTrue(m.is_novault("offsite-b-novault-20261212-010101.tar.gz.enc"))
+        self.assertFalse(m.is_novault("offsite-my-novault-base-20261212-010101.tar.gz.enc"))
+        # a newest backup that holds only the vault: nothing useful, so no copy replaces the older ones
+        self.ms("offsite")
+        good = self.archives()
+        for d in (self.base / ".frugal-bridge/backup", self.base / ".base-folder/backup", self.home / ".frugal-bridge/backup"):
+            if d.is_dir():
+                shutil.rmtree(d)
+        (self.home / "skeleton-base-backups/whole-base.tar.gz").unlink()
+        shutil.rmtree(self.base / ".brain/backups")
+        inner = self.base / ".brain/backups/only-vault"
+        inner.mkdir(parents=True)
+        (inner / "big").write_bytes(b"0" * 3_000_000)           # over a 1 MB cap, but it is the vault: not counted
+        eng = self.base / "engines.json"
+        cfg = json.loads(eng.read_text()) if eng.is_file() else {}
+        cfg["vault"] = str(inner)
+        eng.write_text(json.dumps(cfg))
+        out = self.ms("offsite", "--no-vault", "--max-mb", 1, rc=2)
+        self.assertNotIn("over what is left of the cap", out)
+        self.assertIn("no file of the backups could be copied", out)
+        self.assertEqual(self.archives(), good)
+
+    def test_the_plan_shows_the_vault_excluded_with_no_vault(self):
+        self.ms("--yes")
+        self.fill()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ms_install_plan", REPO / "install.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        m.home = lambda: self.home                          # this test's home, not the real one
+        st = {"frugal_home": str(self.home / "no-frugal-home")}
+        items, left = m.offsite_plan(self.base, st, 10**9, vault=False)
+        self.assertFalse([a for a, _ in items if a.startswith("vault")])
+        self.assertTrue([x for x in left if x.startswith("vault: left out on purpose (--no-vault)")])
+        items, left = m.offsite_plan(self.base, st, 10**9)
+        self.assertIn(("vault", self.vault), items)
+
     def test_keeps_the_newest_archives_and_the_first_runs_choices(self):
         self.ms("--yes")
         self.fill()
@@ -1713,7 +1967,7 @@ class OffsiteTests(Base):
             self.assertTrue((ud / u).is_file(), u)
         payload = self.home / ".local/share/the-mothership/payload/install.py"
         svc = (ud / "the-mothership-offsite.service").read_text()
-        self.assertIn(f"ExecStart=/usr/bin/env python3 {payload} offsite --base {self.base}\n", svc)
+        self.assertIn(f"ExecStart=/usr/bin/env python3 {payload} offsite --base {self.base} --no-vault\n", svc)
         self.assertIn(f"WorkingDirectory={self.base}\n", svc)
         self.assertIn("OnCalendar=daily", (ud / "the-mothership-offsite.timer").read_text())
         boot = (ud / "the-mothership-boot-check.service").read_text()

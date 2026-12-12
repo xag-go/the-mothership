@@ -11,7 +11,7 @@ Usage
                                                 [--purge [--yes-purge-BASENAME]]
   python3 install.py offsite                    one encrypted archive (the vault + the newest backups) for another
                                                 machine: [--offsite-dir DIR] [--passphrase-file FILE] [--max-mb N]
-                                                [--keep N] [--cipher age|openssl] [--timer] [--steps]
+                                                [--keep N] [--cipher age|openssl] [--timer] [--steps] [--no-vault]
   python3 install.py offsite --restore ARCHIVE --to DIR      decrypt and unpack one archive into an empty folder
   python3 install.py boot-check                 doctor + failed user units, sent to the base's notify command
                                                 [--wait SECONDS] [--settle SECONDS] [--no-notify]
@@ -69,6 +69,7 @@ STEPS = ("stage", "base-init", "frugal-project", "connect", "frugal-global", "fr
 # off-site copy: one encrypted archive in a folder of its own, outside the base, for another machine to pull
 OFFSITE_DIR = "~/offsite-copy"
 OFFSITE_KEY = "~/.config/the-mothership/offsite.key"   # the passphrase file: never in the base, the vault or the folder
+OFFSITE_KEY_NV = "~/.config/the-mothership/offsite-novault.key"   # the --no-vault copies: never the older key's path
 OFFSITE_CFG = "offsite.json"                           # in $MOTHERSHIP_HOME: the choices of the first run + the last copy
 OFFSITE_MAX_MB = 500                                   # cap for the backup items in one archive (the vault always goes in)
 OFFSITE_KEEP = 3                                       # archives kept in the folder
@@ -635,8 +636,8 @@ def own_unit_texts(base, payload):
         env = "Environment=" + unit_esc(f"MOTHERSHIP_HOME={mothership_home()}") + "\n"
     head = "Type=oneshot\nWorkingDirectory=" + str(base).replace("%", "%%") + "\n" + env
     return {
-        OFFSITE_SERVICE: "[Unit]\nDescription=The Mothership: encrypted off-site copy (vault + newest backups)\n\n"
-                         f"[Service]\n{head}ExecStart=/usr/bin/env python3 {inst} offsite --base {b}\n"
+        OFFSITE_SERVICE: "[Unit]\nDescription=The Mothership: encrypted off-site copy (newest backups; no vault)\n\n"
+                         f"[Service]\n{head}ExecStart=/usr/bin/env python3 {inst} offsite --base {b} --no-vault\n"
                          "TimeoutStartSec=2h\nNice=10\n",
         OFFSITE_TIMER: "[Unit]\nDescription=The Mothership: daily off-site copy\n\n"
                        f"[Timer]\nOnCalendar=daily\nRandomizedDelaySec=30min\nPersistent=true\nUnit={OFFSITE_SERVICE}\n\n"
@@ -651,6 +652,11 @@ def own_unit_texts(base, payload):
 def offsite_cfg():
     c = load_json(mothership_home() / OFFSITE_CFG)
     return c if isinstance(c, dict) else {}
+
+
+def is_novault(name):
+    """True for an archive made with --no-vault (its name has -novault- right before the date)."""
+    return bool(re.search(r"-novault-\d{8}-\d{6}(?:-\d+)?\.tar\.gz\.(enc|age)$", str(name)))
 
 
 def offsite_archives(d):
@@ -675,10 +681,14 @@ def offsite_warning(now=None):
     age = ((now or time.time()) - arcs[-1].stat().st_mtime) / 86400
     if age > OFFSITE_MAX_AGE_DAYS:
         return (f"the newest copy ({arcs[-1].name}) is {age:.1f} days old (limit {OFFSITE_MAX_AGE_DAYS}): {fix}")
+    last = c.get("last") if isinstance(c.get("last"), dict) else {}
+    skipped = int(last.get("skipped") or 0) if (Path(c["dir"]) / str(last.get("archive") or "\0")).is_file() else 0
+    if skipped:
+        return f"the last copy skipped {skipped} unreadable file(s) (see `offsite.json`, or run `install.py offsite`)"
     return None
 
 
-def tree_bytes(p):
+def tree_bytes(p, exclude=()):
     """Bytes of the regular files in p (a file or a folder; links are not followed)."""
     p = Path(p)
     if p.is_symlink():
@@ -687,6 +697,9 @@ def tree_bytes(p):
         return p.stat().st_size
     n = 0
     for cur, dirs, files in os.walk(p):
+        if any(inside(cur, x) for x in exclude):
+            dirs[:] = []
+            continue
         for f in files:
             try:
                 st = os.lstat(os.path.join(cur, f))
@@ -696,14 +709,17 @@ def tree_bytes(p):
     return n
 
 
-def offsite_plan(base, st, max_bytes, skip=()):
+def offsite_plan(base, st, max_bytes, skip=(), vault=True):
     """What goes into one archive: [(name in the archive, path)], and [text] for what was left out. The vault whole;
     the base's small registry files; from each backup folder only its newest entry, while the cap allows. Never
-    the base itself: its notes are synced and in git already."""
+    the base itself: its notes are synced and in git already. vault=False (--no-vault): the vault is left out
+    on purpose and never read."""
     base = Path(base)
     items, left_out = [], []
     v = vault_root(base)
-    if v.is_dir():
+    if not vault:
+        left_out.append("vault: left out on purpose (--no-vault): the user that makes this copy must not read it")
+    elif v.is_dir():
         items.append(("vault", v))
     else:
         left_out.append(f"vault: {v} does not exist (nothing to copy from it)")
@@ -723,7 +739,7 @@ def offsite_plan(base, st, max_bytes, skip=()):
         if not kids:
             continue
         newest = max(kids, key=lambda k: (k.stat().st_mtime_ns, k.name))
-        size = tree_bytes(newest)
+        size = tree_bytes(newest, () if vault else (v,))
         if size > room:
             left_out.append(f"{r}: newest entry {newest.name} is {size / 1e6:.1f} MB, over what is left of the cap "
                             f"({room / 1e6:.1f} MB): not copied")
@@ -748,7 +764,7 @@ class _Exact:
         return b
 
 
-def tar_add(tar, src, arc, names, errors):
+def tar_add(tar, src, arc, names, errors, exclude=()):
     """Add a file or a folder under the name arc. Links stay links; a file that cannot be read is noted, not fatal."""
     def one(pth, name):
         try:
@@ -766,12 +782,17 @@ def tar_add(tar, src, arc, names, errors):
                 tar.addfile(ti)
         except OSError as e:
             errors.append(f"{pth}: {e}")
+    def skip(pth):                                       # never read a path that is (inside) an excluded one
+        return any(inside(pth, x) for x in exclude)
     src = Path(src)
+    if skip(src):
+        return
     one(src, arc)
     if src.is_dir() and not src.is_symlink():
         for cur, dirs, files in os.walk(src, onerror=lambda e: errors.append(f"{e.filename}: {e.strerror}")):
             dirs.sort()
-            for name in dirs + sorted(files):
+            dirs[:] = [d for d in dirs if not skip(Path(cur) / d)]
+            for name in dirs + sorted(f for f in files if not skip(Path(cur) / f)):
                 pth = Path(cur) / name
                 one(pth, arc + "/" + pth.relative_to(src).as_posix())
             dirs[:] = [d for d in dirs if not (Path(cur) / d).is_symlink()]
@@ -832,7 +853,7 @@ def key_create(cipher, key):
     os.chmod(key, 0o600)
 
 
-def offsite_build(items, left_out, dest, name, cipher, key):
+def offsite_build(items, left_out, dest, name, cipher, key, exclude=()):
     """Stream a tar.gz of `items` straight into the cipher (no clear copy touches the disk), then decrypt it again
     and compare the file list: an archive that cannot be opened with the key is never kept.
     Returns (archive path, number of files, notes about unreadable files)."""
@@ -852,6 +873,8 @@ def offsite_build(items, left_out, dest, name, cipher, key):
         [f"The Mothership {VERSION} off-site copy, made {time.strftime('%Y-%m-%d %H:%M:%S %z')}", f"cipher: {cipher}", "",
          "In this archive:"] + [f"  {arc}  <-  {src}" for arc, src in items] +
         ["", "Left out:"] + [f"  {x}" for x in left_out or ["nothing"]] +
+        ["", "A file that could not be read is skipped and listed in the output of the run and in offsite.json "
+             "(\"unreadable\"), not here."] +
         ["", "Restore: python3 install.py offsite --restore ARCHIVE --to EMPTY-FOLDER, then follow docs/RESTORE.md "
              "(or wiki/sops/restore.md in the base)."]) + "\n"
     try:
@@ -872,7 +895,7 @@ def offsite_build(items, left_out, dest, name, cipher, key):
                     tar.addfile(ti, io.BytesIO(data))
                     names.append("MANIFEST.txt")
                     for arc, src in items:
-                        tar_add(tar, src, arc, names, errors)
+                        tar_add(tar, src, arc, names, errors, exclude)
                 proc.stdin.close()
             except (BrokenPipeError, OSError) as ex:
                 proc.kill()
@@ -1007,7 +1030,8 @@ scope: private
 
 What exists outside this machine: one encrypted archive per day in `{d}` (shared with another machine), made by
 `install.py offsite`. It holds the vault (`{v}`), the base's registry files and the newest entry of each backup
-folder. It does not hold the base itself: the notes are synced and in git.
+folder. It does not hold the base itself: the notes are synced and in git. An archive whose name has `-novault-`
+(the daily copy) holds no vault: take the vault from the newest archive without it, or from your own vault backup.
 
 You need: one archive (`offsite-*.tar.gz.{'age' if cipher == 'age' else 'enc'}`) and the passphrase file (here: `{key}`; your copy
 is in your password manager or on the other machine, outside the shared folder).
@@ -1021,7 +1045,8 @@ is in your password manager or on the other machine, outside the shared folder).
    Without The Mothership: `mkdir -p ~/restore && cd ~ && {decrypt_line(cipher, 'KEYFILE', 'ARCHIVE', 'restore')}`
    ({'needs `age`' if cipher == 'age' else 'needs OpenSSL 1.1.1+ or LibreSSL 3.1+'}).
 3. Read `~/restore/MANIFEST.txt`: what is in the archive and what was left out.
-4. The vault: `mv ~/restore/vault {v}` and `chmod 700 {v}` (only when no vault is there; never over a live one).
+4. The vault (only in an archive made without `--no-vault`, a name without `-novault-`): `mv ~/restore/vault {v}` and
+   `chmod 700 {v}` (only when no vault is there; never over a live one).
 5. The base: clone it from its git remote, or let the sync bring the notes back, into `{base}`.
 6. The products: get The Mothership and run `python3 install.py --base {base} --yes`.
 7. The links from the base into the vault: `python3 tools/brain.py doctor` in the base names what is missing;
@@ -1624,7 +1649,10 @@ class Mothership:
         c = offsite_cfg()
         pick = lambda flag, key, default: Path(os.path.abspath(os.path.expanduser(flag or c.get(key) or default)))
         d = pick(self.a.offsite_dir, "dir", OFFSITE_DIR)
-        key = pick(self.a.passphrase_file, "key", OFFSITE_KEY)
+        if self.a.no_vault:                              # a no-vault copy has a key of its own, never the old one
+            key = pick(self.a.passphrase_file, "novault_key", OFFSITE_KEY_NV)
+        else:
+            key = pick(self.a.passphrase_file, "key", OFFSITE_KEY)
         v = vault_root(base)
         if d.resolve() == home().resolve():
             raise Fail(f"the off-site folder cannot be the home folder itself ({d}); nothing was written")
@@ -1651,7 +1679,8 @@ class Mothership:
             except Fail:
                 base = Path(os.path.expanduser(DEFAULT_BASE))
             return self.offsite_restore(base, Path(os.path.abspath(os.path.expanduser(
-                self.a.passphrase_file or offsite_cfg().get("key") or OFFSITE_KEY))))
+                self.a.passphrase_file or offsite_cfg().get("novault_key" if is_novault(self.a.restore) else "key")
+                or (OFFSITE_KEY_NV if is_novault(self.a.restore) else OFFSITE_KEY)))))
         base = self.resolve_base(False)
         if not base.is_dir():
             raise Fail(f"{base} does not exist")
@@ -1665,6 +1694,15 @@ class Mothership:
             self.say(f"Restore: python3 {self.payload / 'install.py'} offsite --restore ARCHIVE --to EMPTY-FOLDER   "
                      f"(steps: {base / RESTORE_PAGE}, docs/RESTORE.md)")
             return 0
+        try:
+            os.stat(key)
+            if key.is_file() and not os.access(key, os.R_OK):
+                raise PermissionError(13, "Permission denied", str(key))
+        except FileNotFoundError:
+            pass
+        except OSError as ex:
+            raise Fail(f"the passphrase file {key} exists but cannot be read ({ex.strerror or ex}): pass another "
+                       "--passphrase-file (a new one is made when the path is free); nothing was written")
         cipher = cipher_pick(key, asked)
         first = not offsite_cfg().get("dir")
         if not key.is_file():
@@ -1673,7 +1711,11 @@ class Mothership:
                      "). COPY IT NOW to your password manager or to the other machine, outside the shared folder: "
                      "without it no copy can be read.")
         elif key.stat().st_mode & 0o077:
-            os.chmod(key, 0o600)
+            try:
+                os.chmod(key, 0o600)
+            except OSError as ex:
+                raise Fail(f"the passphrase file {key} is readable by others and its mode cannot be changed "
+                           f"({ex.strerror or ex}); nothing was written")
             self.say(f"- passphrase file {key}: mode set to 600 (it was readable by others)")
         if not (read(key) or "").strip():
             raise Fail(f"the passphrase file {key} is empty; nothing was written")
@@ -1682,19 +1724,43 @@ class Mothership:
         if not (d / ".stignore").exists():
             (d / ".stignore").write_text("// written by The Mothership: half-written archives are not shared\n.*.part\n",
                                          encoding="utf-8")
-        items, left_out = offsite_plan(base, st, max_mb * 1000 * 1000, skip=(d,))
+        items, left_out = offsite_plan(base, st, max_mb * 1000 * 1000, skip=(d,), vault=not self.a.no_vault)
         if not any(arc == "vault" or arc.startswith("backups/") for arc, _ in items):
-            raise Fail(f"nothing to copy: no vault at {vault_root(base)} and no backup folder with an entry")
-        out, n, errors = offsite_build(items, left_out, d, base.name, cipher, key)
+            raise Fail("nothing to copy: no backup folder with an entry" if self.a.no_vault else
+                       f"nothing to copy: no vault at {vault_root(base)} and no backup folder with an entry")
+        nv = bool(self.a.no_vault)
+        out, n, errors = offsite_build(items, left_out, d, base.name + ("-novault" if nv else ""), cipher, key,
+                                       exclude=(vault_root(base),) if nv else ())
+        changed = [x for x in errors if x.endswith("changed while it was read")]
+        errors = [x for x in errors if x not in changed]
+        if (errors or nv) and not any(a.startswith(("vault/", "backups/")) for a in offsite_list(cipher, key, out)):
+            out.unlink()                                 # nothing useful was readable: never pass it off as a copy
+            side = out.with_name(out.name + ".sha256")
+            if side.exists():
+                side.unlink()
+            for x in errors[:20]:
+                self.say(f"  ! skipped: {x}")
+            raise Fail(f"no file of the backups could be copied ({len(errors)} unreadable, listed above; or they hold "
+                       "nothing but the vault); the archive was removed and older copies were kept")
         arcs = offsite_archives(d)
+        keep_vault = None                                # a hand-made copy with the vault outlives daily no-vault ones
+        if nv:
+            withv = [a for a in arcs if not is_novault(a.name)]
+            keep_vault = withv[-1] if withv else None
         for old in arcs[:-keep]:
+            if old == keep_vault:
+                continue
             old.unlink()
             side = old.with_name(old.name + ".sha256")
             if side.exists():
                 side.unlink()
-        cfg = {"dir": str(d), "key": str(key), "cipher": cipher, "max_mb": max_mb, "keep": keep, "base": str(base),
+        oc = offsite_cfg()
+        kk = {"novault_key": str(key), **({"key": oc["key"]} if oc.get("key") else {})} if nv else \
+            {"key": str(key), **({"novault_key": oc["novault_key"]} if oc.get("novault_key") else {})}
+        cfg = {"dir": str(d), **kk, "cipher": cipher, "max_mb": max_mb, "keep": keep, "base": str(base),
                "last": {"archive": out.name, "time": int(time.time()), "files": n, "bytes": out.stat().st_size,
-                        "left_out": left_out, "unreadable": errors[:50]}}
+                        "left_out": left_out, "unreadable": errors[:50], "skipped": len(errors),
+                        "no_vault": bool(self.a.no_vault)}}
         write_if_changed(mothership_home() / OFFSITE_CFG, dump(cfg))
         self.say(f"off-site copy: {out} ({n} files, {out.stat().st_size / 1e6:.1f} MB, {cipher}, mode 600; read back "
                  f"with the passphrase file: complete). Kept in the folder: {min(len(arcs), keep)} of at most {keep}.")
@@ -1702,8 +1768,15 @@ class Mothership:
             self.say(f"  + {arc}  <-  {src}")
         for x in left_out:
             self.say(f"  - left out: {x}")
-        for x in errors[:20]:
-            self.say(f"  ! not read: {x}")
+        if errors:
+            self.say(f"WARN off-site copy: {len(errors)} file(s) could not be read and were skipped (the rest of the copy "
+                     "is complete and was read back):")
+            for x in errors[:200]:
+                self.say(f"  ! skipped: {x}")
+            if len(errors) > 200:
+                self.say(f"  ! ... and {len(errors) - 200} more")
+        for x in changed[:20]:
+            self.say(f"  ! kept, but changed while it was read: {x[:-len(': changed while it was read')]}")
         self.restore_page(base, d, key, cipher)
         if first:
             for line in syncthing_steps(d, key, cipher):
@@ -1712,7 +1785,7 @@ class Mothership:
                      f"(steps: {base / RESTORE_PAGE})")
             if not self.a.timer:
                 self.say(f"Daily copy: python3 {self.payload / 'install.py'} offsite --timer   (enables {OFFSITE_TIMER})")
-        rc = 1 if errors else 0
+        rc = 0                                          # an archive that was written and read back is a success
         if self.a.timer:
             rc = self.offsite_timer(base, st) or rc
         return rc
@@ -2316,7 +2389,10 @@ class Mothership:
             arcs = offsite_archives(c["dir"])
             self.say(f"off-site copy: {c['dir']} ({len(arcs)} archive(s), {c.get('cipher')}"
                      + (f", newest {arcs[-1].name}" if arcs else "") + f"); passphrase file {c.get('key')}; daily timer "
-                     + ("enabled" if OFFSITE_TIMER in (sd.get("own_enabled") or []) else "not enabled"))
+                     + ("enabled" if OFFSITE_TIMER in (sd.get("own_enabled") or []) else "not enabled")
+                     + (f"; last copy skipped {c['last']['skipped']} unreadable file(s)"
+                        if isinstance(c.get("last"), dict) and c["last"].get("skipped") and
+                        (Path(c["dir"]) / str(c["last"].get("archive") or "\0")).is_file() else ""))
         else:
             self.say("off-site copy: not set up (python3 install.py offsite)")
         return 0
@@ -2360,7 +2436,10 @@ def main(argv=None):
     p.add_argument("--cipher", choices=("age", "openssl"), help="offsite: default age when installed, else openssl "
                    "AES-256 (PBKDF2)")
     p.add_argument("--max-mb", type=int, metavar="N", help=f"offsite: cap for the backup entries in one archive "
-                   f"(default {OFFSITE_MAX_MB}; the vault always goes in whole)")
+                   f"(default {OFFSITE_MAX_MB}; the vault, unless --no-vault, always goes in whole)")
+    p.add_argument("--no-vault", action="store_true", help="offsite: leave the vault out of the archive and never read "
+                   "it (the daily unit always passes this: the user that runs it must not be able to read the vault, "
+                   "and the passphrase file is readable by that user, so a vault inside the archive would be a leak)")
     p.add_argument("--keep", type=int, metavar="N", help=f"offsite: archives kept in the folder (default {OFFSITE_KEEP})")
     p.add_argument("--steps", action="store_true", help="offsite: only print the sharing and restore steps")
     p.add_argument("--restore", metavar="ARCHIVE", help="offsite: decrypt and unpack this archive into --to DIR")
