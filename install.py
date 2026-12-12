@@ -797,7 +797,12 @@ def tar_add(tar, src, arc, names, errors, exclude=()):
         if not vino:
             seen, blind = set(), []
             for x in exclude:
-                if not os.path.lexists(x):               # no vault: no file of it can be linked anywhere
+                try:
+                    os.lstat(x)
+                except FileNotFoundError:                # no vault: no file of it can be linked anywhere
+                    continue
+                except OSError as e:                     # there, but out of reach: nothing can be cleared
+                    blind.append(e)
                     continue
                 for cur, _d, fs in os.walk(x, onerror=lambda e: blind.append(e)):
                     for f in fs:
@@ -1002,11 +1007,12 @@ def offsite_open(cipher, key, archive):
                    f"({detail})")
 
 
-def offsite_list(cipher, key, archive):
+def offsite_list(cipher, key, archive, links=False):
+    """Names of the regular files in the archive (links=True: hard links too, which also hold file content)."""
     import tarfile
     proc, tar = offsite_open(cipher, key, archive)
     try:
-        return [m.name for m in tar if m.isreg()]
+        return [m.name for m in tar if m.isreg() or (links and m.islnk())]
     except (tarfile.TarError, OSError, EOFError) as ex:
         raise Fail(f"{archive} did not read back ({ex})")
     finally:
@@ -1802,7 +1808,7 @@ class Mothership:
                                        exclude=(vault_root(base),) if nv else (), kind=".novault" if nv else "")
         changed = [x for x in errors if x.endswith("changed while it was read")]
         errors = [x for x in errors if x not in changed]
-        if (errors or nv) and not any(a.startswith(("vault/", "backups/")) for a in offsite_list(cipher, key, out)):
+        if (errors or nv) and not any(a.startswith(("vault/", "backups/")) for a in offsite_list(cipher, key, out, links=True)):
             out.unlink()                                 # nothing useful was readable: never pass it off as a copy
             side = out.with_name(out.name + ".sha256")
             if side.exists():
@@ -1814,7 +1820,12 @@ class Mothership:
         # only this base's copies of the same kind (with or without the vault) are counted and pruned: daily
         # no-vault copies never push out a copy that holds the vault, and other bases' copies are never touched
         arcs = offsite_mine(d, base.name, nv)
-        for old in ([] if changed else arcs[:-keep]):      # a copy with a file that changed while read replaces nothing
+        vr = str(vault_root(base))
+        short = [] if nv else [x for x in errors if x == vr or x.startswith((vr + "/", vr + ":"))]
+        if short:                                       # a copy with the vault where part of the vault is missing
+            self.say(f"WARN off-site copy: {len(short)} vault path(s) could not be read: older copies are kept")
+        for old in ([] if changed or short else arcs[:-keep]):   # a copy with a file that changed while read, or
+            # with part of the vault missing, replaces nothing
             if old == out:                              # never the copy just written, whatever the file times say
                 continue
             old.unlink()

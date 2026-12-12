@@ -1958,6 +1958,64 @@ class OffsiteTests(Base):
         self.ms("offsite", "--restore", self.archives()[0], "--to", dest)
         self.assertEqual((dest / "backups/base-brain-backups/connect-new/settings.json").read_text(), "NEW")
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_a_vault_out_of_reach_keeps_hard_links_out(self):
+        import importlib.util
+        import tarfile
+        spec = importlib.util.spec_from_file_location("ms_install_reach", REPO / "install.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        top = self.tmp / "locked"
+        (top / "vault").mkdir(parents=True)
+        (top / "vault/secret").write_text(VAULT_TEXT)
+        src = self.tmp / "bk"
+        src.mkdir()
+        os.link(top / "vault/secret", src / "hard")
+        (src / "plain").write_text("ok")
+        os.chmod(top, 0o600)                                  # the vault's parent cannot be passed through
+        names, errors = [], []
+        try:
+            with tarfile.open(self.tmp / "t.tar", "w") as tar:
+                m.tar_add(tar, src, "bk", names, errors, exclude=(top / "vault",))
+        finally:
+            os.chmod(top, 0o700)
+        self.assertNotIn("bk/hard", names)
+        self.assertIn("bk/plain", names)
+        self.assertTrue(any("hard: has several links" in e for e in errors), errors)
+
+    def test_no_vault_and_a_backup_that_is_a_hard_link_of_a_registry_file_is_a_copy(self):
+        self.ms("--yes")
+        self.fill()
+        shutil.rmtree(self.vault)
+        for d in (self.base / ".frugal-bridge/backup", self.base / ".base-folder/backup", self.home / ".frugal-bridge/backup",
+                  self.home / "skeleton-base-backups"):
+            if d.is_dir():
+                shutil.rmtree(d)
+        b = self.base / ".brain/backups/connect-new"
+        (b / "settings.json").unlink()
+        (self.base / "projects.json").write_text('{"p": 1}')
+        os.link(self.base / "projects.json", b / "projects.json")
+        self.ms("offsite", "--no-vault")
+        dest = self.tmp / "r"
+        self.ms("offsite", "--restore", self.archives()[0], "--to", dest)
+        self.assertEqual((dest / "backups/base-brain-backups/connect-new/projects.json").read_text(), '{"p": 1}')
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_a_copy_with_part_of_the_vault_unreadable_never_rotates_out_the_older_ones(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite", "--keep", 1)
+        good = self.archives()
+        os.chmod(self.vault / "claude", 0)
+        try:
+            out = self.ms("offsite", "--keep", 1)
+        finally:
+            os.chmod(self.vault / "claude", 0o700)
+        self.assertIn("older copies are kept", out)
+        for a in good:
+            self.assertTrue(a.is_file())
+        self.assertEqual(len(self.archives()), 2)
+
     def test_retention_is_per_base_and_never_deletes_the_copy_just_written(self):
         self.ms("--yes")
         self.fill()
