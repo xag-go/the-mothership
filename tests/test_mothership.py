@@ -2016,6 +2016,43 @@ class OffsiteTests(Base):
             self.assertTrue(a.is_file())
         self.assertEqual(len(self.archives()), 2)
 
+    def test_a_copy_without_the_vault_never_rotates_out_the_last_one_with_it(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite", "--keep", 1)
+        good = self.archives()
+        shutil.move(str(self.vault), str(self.tmp / "vault-away"))
+        try:
+            out = self.ms("offsite", "--keep", 1)
+        finally:
+            shutil.move(str(self.tmp / "vault-away"), str(self.vault))
+        self.assertIn("older copies are kept", out)
+        for a in good:
+            self.assertTrue(a.is_file())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_two_hard_links_of_an_unreadable_file_are_no_copy(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite", "--no-vault", "--keep", 1)
+        good = self.archives()
+        shutil.rmtree(self.vault)
+        for d in (self.base / ".frugal-bridge/backup", self.base / ".base-folder/backup", self.home / ".frugal-bridge/backup",
+                  self.home / "skeleton-base-backups"):
+            if d.is_dir():
+                shutil.rmtree(d)
+        b = self.base / ".brain/backups/connect-new"
+        (b / "settings.json").unlink()
+        (b / "a").write_text("secretless")
+        os.link(b / "a", b / "b")
+        os.chmod(b / "a", 0)
+        try:
+            out = self.ms("offsite", "--no-vault", "--keep", 1, rc=2)
+        finally:
+            os.chmod(b / "a", 0o600)
+        self.assertIn("no file of the backups could be copied", out)
+        self.assertEqual(self.archives(), good)
+
     def test_retention_is_per_base_and_never_deletes_the_copy_just_written(self):
         self.ms("--yes")
         self.fill()

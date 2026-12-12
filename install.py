@@ -829,18 +829,24 @@ def tar_add(tar, src, arc, names, errors, exclude=()):
             if exclude and os.path.isfile(pth) and not os.path.islink(pth) and os.lstat(pth).st_nlink > 1 \
                     and vault_inode(pth):
                 return                                  # a hard link of a vault file: same secret, other name
+            if os.path.isfile(pth) and not os.path.islink(pth):
+                # opened before tar notes its inode: a file that cannot be opened never becomes the target of a
+                # later hard-link entry (which would point at nothing in the archive)
+                with open(pth, "rb") as fh:
+                    ti = tar.gettarinfo(arcname=name, fileobj=fh)
+                    if ti.isreg():
+                        ex = _Exact(fh, ti.size)
+                        tar.addfile(ti, ex)
+                        if ex.short:
+                            errors.append(f"{pth}: changed while it was read")
+                        names.append(name)
+                    else:
+                        tar.addfile(ti)                 # a hard link of a file already in the archive
+                return
             ti = tar.gettarinfo(str(pth), arcname=name)
             if ti is None:
                 return                                  # a socket or the like
-            if ti.isreg():
-                with open(pth, "rb") as fh:
-                    ex = _Exact(fh, ti.size)
-                    tar.addfile(ti, ex)
-                if ex.short:
-                    errors.append(f"{pth}: changed while it was read")
-                names.append(name)
-            else:
-                tar.addfile(ti)
+            tar.addfile(ti)
         except OSError as e:
             errors.append(f"{pth}: {e}")
     def skip(pth):                                       # never read a path that is (inside) an excluded one
@@ -1822,8 +1828,10 @@ class Mothership:
         arcs = offsite_mine(d, base.name, nv)
         vr = str(vault_root(base))
         short = [] if nv else [x for x in errors if x == vr or x.startswith((vr + "/", vr + ":"))]
+        if not nv and not any(arc == "vault" for arc, _ in items):
+            short.append(f"{vr}: no vault to copy")     # a copy meant to hold the vault but without it
         if short:                                       # a copy with the vault where part of the vault is missing
-            self.say(f"WARN off-site copy: {len(short)} vault path(s) could not be read: older copies are kept")
+            self.say(f"WARN off-site copy: the vault is missing or partly unreadable in this copy ({len(short)} path(s)): older copies are kept")
         for old in ([] if changed or short else arcs[:-keep]):   # a copy with a file that changed while read, or
             # with part of the vault missing, replaces nothing
             if old == out:                              # never the copy just written, whatever the file times say
