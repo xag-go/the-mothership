@@ -74,7 +74,7 @@ OFFSITE_CFG = "offsite.json"                           # in $MOTHERSHIP_HOME: th
 OFFSITE_MAX_MB = 500                                   # cap for the backup items in one archive (the vault always goes in)
 OFFSITE_KEEP = 3                                       # archives kept in the folder
 OFFSITE_MAX_AGE_DAYS = 2                               # check warns when the newest archive is older
-OFFSITE_RE = re.compile(r"^offsite-.+-\d{8}-\d{6}(?:-\d+)?\.tar\.gz\.(enc|age)$")
+OFFSITE_RE = re.compile(r"^offsite-.+-\d{8}-\d{6}(?:-\d+)?(?:\.novault)?\.tar\.gz\.(enc|age)$")
 OPENSSL_ENC = ["enc", "-aes-256-cbc", "-pbkdf2", "-iter", "600000", "-md", "sha256"]
 OFFSITE_SERVICE, OFFSITE_TIMER = "the-mothership-offsite.service", "the-mothership-offsite.timer"
 BOOT_UNIT = "the-mothership-boot-check.service"
@@ -654,12 +654,19 @@ def offsite_cfg():
     return c if isinstance(c, dict) else {}
 
 
-def is_novault(name, base=None):
-    """True for an archive made with --no-vault (its name has +novault- right before the date). `base` (the base
-    folder's name) keeps a base that is itself called x+novault from making every copy of it look like one."""
-    if base and re.match(rf"offsite-{re.escape(str(base))}-\d{{8}}-\d{{6}}", str(name)):
-        return False
-    return bool(re.search(r"\+novault-\d{8}-\d{6}(?:-\d+)?\.tar\.gz\.(enc|age)$", str(name)))
+def is_novault(name):
+    """True for an archive made with --no-vault: `.novault` right after the date, before `.tar.gz`. The kind sits
+    after the date, where no base folder name can reach (the name is offsite-BASE-DATE[-N][.novault].tar.gz.EXT),
+    so a base with any name, `x+novault` or `x.novault` too, never looks like the other kind."""
+    return bool(re.search(r"-\d{8}-\d{6}(?:-\d+)?\.novault\.tar\.gz\.(enc|age)$", str(name)))
+
+
+def offsite_mine(d, base_name, nv):
+    """This base's archives of one kind (with or without the vault) in folder d, oldest first: the name must be
+    exactly offsite-BASE-DATE[-N][.novault].tar.gz.EXT for this base, so other bases' copies never count."""
+    r = re.compile(rf"^offsite-{re.escape(base_name)}-\d{{8}}-\d{{6}}(?:-\d+)?"
+                   rf"{re.escape('.novault') if nv else ''}\.tar\.gz\.(enc|age)$")
+    return [a for a in offsite_archives(d) if r.match(a.name)]
 
 
 def offsite_archives(d):
@@ -897,7 +904,7 @@ def key_create(cipher, key):
     os.chmod(key, 0o600)
 
 
-def offsite_build(items, left_out, dest, name, cipher, key, exclude=()):
+def offsite_build(items, left_out, dest, name, cipher, key, exclude=(), kind=""):
     """Stream a tar.gz of `items` straight into the cipher (no clear copy touches the disk), then decrypt it again
     and compare the file list: an archive that cannot be opened with the key is never kept.
     Returns (archive path, number of files, notes about unreadable files)."""
@@ -908,9 +915,9 @@ def offsite_build(items, left_out, dest, name, cipher, key, exclude=()):
     dest = Path(dest)
     ext = "age" if cipher == "age" else "enc"
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    out, n = dest / f"offsite-{name}-{stamp}.tar.gz.{ext}", 2
+    out, n = dest / f"offsite-{name}-{stamp}{kind}.tar.gz.{ext}", 2
     while out.exists():
-        out, n = dest / f"offsite-{name}-{stamp}-{n}.tar.gz.{ext}", n + 1
+        out, n = dest / f"offsite-{name}-{stamp}-{n}{kind}.tar.gz.{ext}", n + 1
     tmp = out.with_name("." + out.name + ".part")
     names, errors = [], []
     manifest = "\n".join(
@@ -1074,7 +1081,7 @@ scope: private
 
 What exists outside this machine: one encrypted archive per day in `{d}` (shared with another machine), made by
 `install.py offsite`. It holds the vault (`{v}`), the base's registry files and the newest entry of each backup
-folder. It does not hold the base itself: the notes are synced and in git. An archive whose name has `+novault-`
+folder. It does not hold the base itself: the notes are synced and in git. An archive whose name ends in `.novault.tar.gz...`
 (the daily copy) holds no vault: take the vault from the newest archive without it, or from your own vault backup.
 
 You need: one archive (`offsite-*.tar.gz.{'age' if cipher == 'age' else 'enc'}`) and the passphrase file (here: `{key}`; your copy
@@ -1089,7 +1096,7 @@ is in your password manager or on the other machine, outside the shared folder).
    Without The Mothership: `mkdir -p ~/restore && cd ~ && {decrypt_line(cipher, 'KEYFILE', 'ARCHIVE', 'restore')}`
    ({'needs `age`' if cipher == 'age' else 'needs OpenSSL 1.1.1+ or LibreSSL 3.1+'}).
 3. Read `~/restore/MANIFEST.txt`: what is in the archive and what was left out.
-4. The vault (only in an archive made without `--no-vault`, a name without `+novault-`): `mv ~/restore/vault {v}` and
+4. The vault (only in an archive made without `--no-vault`, a name without `.novault.`): `mv ~/restore/vault {v}` and
    `chmod 700 {v}` (only when no vault is there; never over a live one).
 5. The base: clone it from its git remote, or let the sync bring the notes back, into `{base}`.
 6. The products: get The Mothership and run `python3 install.py --base {base} --yes`.
@@ -1727,14 +1734,16 @@ class Mothership:
             if self.a.passphrase_file:
                 return self.offsite_restore(base, ex(self.a.passphrase_file))
             normal, nv = ex(oc.get("key") or OFFSITE_KEY), ex(oc.get("novault_key") or OFFSITE_KEY_NV)
-            cands = [nv, normal] if is_novault(Path(self.a.restore).name, base.name) else [normal, nv]
+            cands = [nv, normal] if is_novault(Path(self.a.restore).name) else [normal, nv]
             cands = [k for i, k in enumerate(cands) if k.is_file() and k not in cands[:i]] or cands[:1]
-            for i, k in enumerate(cands):                # a legacy name can be ambiguous: the other key gets a try
+            errs = []
+            for k in cands:                              # every key file gets its try, whatever made the last one fail
                 try:
                     return self.offsite_restore(base, k)
                 except Fail as e:
-                    if i == len(cands) - 1 or "could not be" not in str(e):
-                        raise
+                    if str(e) not in errs:
+                        errs.append(str(e))
+            raise Fail("\n".join(errs))
         base = self.resolve_base(False)
         if not base.is_dir():
             raise Fail(f"{base} does not exist")
@@ -1784,8 +1793,8 @@ class Mothership:
                         f"nothing to copy: no vault at {vault_root(base)} and no backup folder with an entry")
                        + "".join(f"\n  - left out: {x}" for x in left_out))
         nv = bool(self.a.no_vault)
-        out, n, errors = offsite_build(items, left_out, d, base.name + ("+novault" if nv else ""), cipher, key,
-                                       exclude=(vault_root(base),) if nv else ())
+        out, n, errors = offsite_build(items, left_out, d, base.name, cipher, key,
+                                       exclude=(vault_root(base),) if nv else (), kind=".novault" if nv else "")
         changed = [x for x in errors if x.endswith("changed while it was read")]
         errors = [x for x in errors if x not in changed]
         if (errors or nv) and not any(a.startswith(("vault/", "backups/")) for a in offsite_list(cipher, key, out)):
@@ -1797,10 +1806,9 @@ class Mothership:
                 self.say(f"  ! skipped: {x}")
             raise Fail(f"no file of the backups could be copied ({len(errors)} unreadable, listed above; or they hold "
                        "nothing but the vault); the archive was removed and older copies were kept")
-        mine_re = re.compile(rf"^offsite-{re.escape(base.name)}(?:\+novault)?-\d{{8}}-\d{{6}}(?:-\d+)?\.tar\.gz\.(enc|age)$")
         # only this base's copies of the same kind (with or without the vault) are counted and pruned: daily
         # no-vault copies never push out a copy that holds the vault, and other bases' copies are never touched
-        arcs = [a for a in offsite_archives(d) if mine_re.match(a.name) and is_novault(a.name, base.name) == nv]
+        arcs = offsite_mine(d, base.name, nv)
         for old in ([] if changed else arcs[:-keep]):      # a copy with a file that changed while read replaces nothing
             if old == out:                              # never the copy just written, whatever the file times say
                 continue
@@ -1919,6 +1927,9 @@ class Mothership:
         except Fail:
             if made and dest.is_dir():
                 shutil.rmtree(dest)
+            elif dest.is_dir():                         # it was empty: leave it empty (another key may try next)
+                for x in list(dest.iterdir()):
+                    shutil.rmtree(x) if x.is_dir() and not x.is_symlink() else x.unlink()
             raise
         self.say(f"restored {n} files from {arc.name} into {dest} (mode 700)")
         self.say(f"  {dest / 'MANIFEST.txt'}: what the archive holds")
@@ -2441,7 +2452,7 @@ class Mothership:
         c = offsite_cfg()
         if c.get("dir"):
             arcs = offsite_archives(c["dir"])
-            nvn = bool(arcs) and is_novault(arcs[-1].name, Path(c.get("base") or "").name)
+            nvn = bool(arcs) and is_novault(arcs[-1].name)
             self.say(f"off-site copy: {c['dir']} ({len(arcs)} archive(s), "
                      f"{c.get('novault_cipher' if nvn else 'cipher') or c.get('cipher')}"
                      + (f", newest {arcs[-1].name}" if arcs else "") + "); passphrase file "

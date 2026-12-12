@@ -138,7 +138,7 @@ python3 ~/.local/share/the-mothership/payload/install.py offsite --steps  # prin
   its own file (default `~/.config/the-mothership/offsite-novault.key`, made on first use, mode 600) and remembers
   it. A key path that exists but cannot be read is a clear error, and nothing at that path is changed. Only files
   named like our archives are ever pruned. A daily `--no-vault` copy never removes the newest copy that holds the
-  vault (archive names with `+novault-` hold none).
+  vault (archive names ending in `.novault.tar.gz.enc` or `.age` hold none).
 - **What goes in:** the vault (Skeleton Base's folder of secret files, whole), the base's registry files
   (`.mothership.json`, `.kits.json`, `engines.json`, `projects.json`) and the newest entry of each backup folder of
   the base and the products, while the cap allows (`--max-mb`, default 500). What did not fit is listed in the

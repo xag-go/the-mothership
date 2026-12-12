@@ -46,7 +46,7 @@ The base itself is not in it: get it from its git remote or its note sync.
    ```
 
 3. Read `~/restore/MANIFEST.txt`.
-4. The vault (only in an archive made without `--no-vault`: its name has no `+novault-`; the daily copy never
+4. The vault (only in an archive made without `--no-vault`: its name has no `.novault.` before `.tar.gz`; the daily copy never
    holds it, and a hand-made one with the vault is kept beside the daily ones): move `~/restore/vault` to the vault path (`engines.json` "vault" in the base, else
    `~/.<base folder name>-secret`) and `chmod 700` it. Only when no vault is there.
 5. The base: clone it from its git remote, or let the sync bring the notes back.
