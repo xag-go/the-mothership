@@ -2086,6 +2086,27 @@ class OffsiteTests(Base):
         self.assertIn("noted as saved", self.ms("offsite", "--key-saved"))
         self.assertNotIn("--key-saved", self.ms("check", rc=None))
 
+    def test_a_new_no_vault_key_from_a_run_that_failed_is_still_reminded(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite")
+        away = self.tmp / "away"
+        away.mkdir()
+        moved = []
+        for d in (self.base / ".frugal-bridge/backup", self.base / ".base-folder/backup", self.home / ".frugal-bridge/backup",
+                  self.home / "skeleton-base-backups", self.base / ".brain/backups"):
+            if d.is_dir():
+                t = away / str(len(moved))
+                shutil.move(str(d), str(t))
+                moved.append((t, d))
+        self.ms("offsite", "--no-vault", rc=2)                # nothing to copy, but the new key was made
+        for t, d in moved:
+            shutil.move(str(t), str(d))
+        self.ms("offsite", "--no-vault")
+        self.assertIn("--key-saved", self.ms("check", rc=None))
+        cfg = json.loads((self.home / ".local/share/the-mothership/offsite.json").read_text())
+        self.assertEqual(cfg["novault_cipher"], cfg["cipher"])
+
     def test_retention_is_per_base_and_never_deletes_the_copy_just_written(self):
         self.ms("--yes")
         self.fill()

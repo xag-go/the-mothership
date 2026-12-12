@@ -1749,7 +1749,9 @@ class Mothership:
         keep = self.a.keep if self.a.keep is not None else int(c.get("keep") or OFFSITE_KEEP)
         if mx < 0 or keep < 1:
             raise Fail("--max-mb must be 0 or more and --keep 1 or more")
-        return d, key, self.a.cipher or c.get("novault_cipher" if self.a.no_vault else "cipher"), mx, keep
+        # a first no-vault key follows the cipher the owner already uses, so restoring needs no new tool
+        return d, key, self.a.cipher or c.get("novault_cipher" if self.a.no_vault else "cipher") or c.get("cipher"), \
+            mx, keep
 
     def offsite(self):
         import time
@@ -1809,6 +1811,9 @@ class Mothership:
         if made_key:
             key_create(cipher, key)
             if not first:                               # e.g. the first daily copy without the vault after an update
+                oc0 = offsite_cfg()                     # noted at once: a run that fails later still leaves the reminder
+                oc0["key_unsaved"] = str(key)
+                write_if_changed(mothership_home() / OFFSITE_CFG, dump(oc0))
                 self.say(f"WARN off-site copy: a new passphrase file was made: {key}. The copies from now on need it; "
                          "copy it to your password manager or the other machine, then run `install.py offsite "
                          "--key-saved` (`check` reminds you until then).")
