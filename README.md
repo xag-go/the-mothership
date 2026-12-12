@@ -136,7 +136,7 @@ python3 ~/.local/share/the-mothership/payload/install.py offsite --steps  # prin
   (exit 0) when it was written and read back, and `offsite.json` records the number skipped.
 - **Key for `--no-vault`:** without `--passphrase-file`, a `--no-vault` copy never reuses the older key path: it uses
   its own file (default `~/.config/the-mothership/offsite-novault.key`, made on first use, mode 600) and remembers
-  it. A key path that exists but cannot be read is a clear error, and nothing at that path is changed. Only files
+  it. When such a new key file is made after the first copy (the first daily copy after an update), the run prints a `WARN` and `check` reminds you to copy it to a safe place until you run `install.py offsite --key-saved`. A key path that exists but cannot be read is a clear error, and nothing at that path is changed. Only files
   named like our archives are ever pruned. A daily `--no-vault` copy never removes the newest copy that holds the
   vault (archive names ending in `.novault.tar.gz.enc` or `.age` hold none).
 - **What goes in:** the vault (Skeleton Base's folder of secret files, whole), the base's registry files

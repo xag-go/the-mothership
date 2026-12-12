@@ -598,7 +598,8 @@ def systemctl(*args):
 # ------------------------------------------------------------------ off-site copy, own units, notify
 def inside(p, root):
     """True when p is root or lies under it (both resolved: a link into root counts as inside)."""
-    p, root = Path(p).resolve(), Path(root).resolve()
+    # realpath, not Path.resolve(): Python 3.10-3.12 raise RuntimeError on a link loop, realpath does not
+    p, root = Path(os.path.realpath(p)), Path(os.path.realpath(root))
     return p == root or root in p.parents
 
 
@@ -698,6 +699,10 @@ def offsite_warning(now=None):
     age = ((now or time.time()) - arcs[-1].stat().st_mtime) / 86400
     if age > OFFSITE_MAX_AGE_DAYS:
         return (f"the newest copy ({arcs[-1].name}) is {age:.1f} days old (limit {OFFSITE_MAX_AGE_DAYS}): {fix}")
+    if c.get("key_unsaved") and Path(c["key_unsaved"]).is_file():
+        return (f"a new passphrase file {c['key_unsaved']} was made for the daily copies (they are encrypted with it, "
+                "not with the older one): copy it to your password manager or the other machine, outside the shared "
+                "folder, then run `install.py offsite --key-saved`")
     last = c.get("last") if isinstance(c.get("last"), dict) else {}
     skipped = int(last.get("skipped") or 0) if (Path(c["dir"]) / str(last.get("archive") or "\0")).is_file() else 0
     if skipped:
@@ -1768,6 +1773,14 @@ class Mothership:
                     if str(e) not in errs:
                         errs.append(str(e))
             raise Fail("\n".join(errs))
+        if self.a.key_saved:
+            c = offsite_cfg()
+            k = c.pop("key_unsaved", None)
+            if c.get("dir"):
+                write_if_changed(mothership_home() / OFFSITE_CFG, dump(c))
+            self.say(f"off-site copy: passphrase file {k} noted as saved" if k else "off-site copy: no new passphrase "
+                     "file waits to be saved")
+            return 0
         base = self.resolve_base(False)
         if not base.is_dir():
             raise Fail(f"{base} does not exist")
@@ -1792,8 +1805,13 @@ class Mothership:
                        "--passphrase-file (a new one is made when the path is free); nothing was written")
         cipher = cipher_pick(key, asked)
         first = not offsite_cfg().get("dir")
-        if not key.is_file():
+        made_key = not key.is_file()
+        if made_key:
             key_create(cipher, key)
+            if not first:                               # e.g. the first daily copy without the vault after an update
+                self.say(f"WARN off-site copy: a new passphrase file was made: {key}. The copies from now on need it; "
+                         "copy it to your password manager or the other machine, then run `install.py offsite "
+                         "--key-saved` (`check` reminds you until then).")
             self.say(f"- passphrase file created: {key} (mode 600; {'an age key' if cipher == 'age' else '48 random bytes'}"
                      "). COPY IT NOW to your password manager or to the other machine, outside the shared folder: "
                      "without it no copy can be read.")
@@ -1865,7 +1883,9 @@ class Mothership:
             {"key": str(key), **({"novault_key": oc["novault_key"]} if oc.get("novault_key") else {})}
         cc = {"novault_cipher": cipher, **({"cipher": oc["cipher"]} if oc.get("cipher") else {})} if nv else \
             {"cipher": cipher, **({"novault_cipher": oc["novault_cipher"]} if oc.get("novault_cipher") else {})}
+        unsaved = str(key) if made_key and not first else oc.get("key_unsaved")
         cfg = {"dir": str(d), **kk, **cc, "max_mb": max_mb, "keep": keep, "base": str(base),
+               **({"key_unsaved": unsaved} if unsaved else {}),
                "last": {"archive": out.name, "time": int(time.time()), "files": n, "bytes": out.stat().st_size,
                         "left_out": left_out, "unreadable": errors[:50], "skipped": len(errors),
                         "no_vault": bool(self.a.no_vault)}}
@@ -2552,6 +2572,8 @@ def main(argv=None):
     p.add_argument("--no-vault", action="store_true", help="offsite: leave the vault out of the archive and never read "
                    "it (the daily unit always passes this: the user that runs it must not be able to read the vault, "
                    "and the passphrase file is readable by that user, so a vault inside the archive would be a leak)")
+    p.add_argument("--key-saved", action="store_true", help="offsite: you copied the new passphrase file to a safe "
+                   "place (`check` stops reminding you)")
     p.add_argument("--keep", type=int, metavar="N", help=f"offsite: archives kept in the folder (default {OFFSITE_KEEP})")
     p.add_argument("--steps", action="store_true", help="offsite: only print the sharing and restore steps")
     p.add_argument("--restore", metavar="ARCHIVE", help="offsite: decrypt and unpack this archive into --to DIR")

@@ -2066,6 +2066,26 @@ class OffsiteTests(Base):
         self.ms("offsite", "--no-vault", "--keep", 1)           # same parts as the copy before it: that one goes
         self.assertEqual(len(self.archives()), 2)
 
+    def test_a_link_loop_in_a_backup_does_not_stop_a_no_vault_copy(self):
+        self.ms("--yes")
+        self.fill()
+        os.symlink("self-loop", self.base / ".brain/backups/connect-new/self-loop")
+        self.ms("offsite", "--no-vault")
+        self.assertEqual(len(self.archives()), 1)
+
+    def test_a_new_no_vault_key_after_the_first_copy_is_reminded_until_noted_as_saved(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite")
+        self.assertIn("check: OK", self.ms("check", rc=None))
+        out = self.ms("offsite", "--no-vault")
+        self.assertIn("WARN off-site copy: a new passphrase file was made", out)
+        self.assertIn("--key-saved", self.ms("check", rc=None))
+        self.ms("offsite", "--no-vault")                      # still not saved: the reminder stays
+        self.assertIn("--key-saved", self.ms("check", rc=None))
+        self.assertIn("noted as saved", self.ms("offsite", "--key-saved"))
+        self.assertNotIn("--key-saved", self.ms("check", rc=None))
+
     def test_retention_is_per_base_and_never_deletes_the_copy_just_written(self):
         self.ms("--yes")
         self.fill()
