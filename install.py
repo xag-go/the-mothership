@@ -661,6 +661,13 @@ def is_novault(name):
     return bool(re.search(r"-\d{8}-\d{6}(?:-\d+)?\.novault\.tar\.gz\.(enc|age)$", str(name)))
 
 
+def offsite_parts(names):
+    """What an archive covers, from its file names: `vault`, `base-state`, and one `backups/LABEL` per backup
+    folder (the entry inside it changes from day to day; the folder does not)."""
+    return {"/".join(x.split("/")[:2]) if x.startswith("backups/") else x.split("/")[0]
+            for x in names if "/" in x}
+
+
 def offsite_mine(d, base_name, nv):
     """This base's archives of one kind (with or without the vault) in folder d, oldest first: the name must be
     exactly offsite-BASE-DATE[-N][.novault].tar.gz.EXT for this base, so other bases' copies never count."""
@@ -1814,7 +1821,8 @@ class Mothership:
                                        exclude=(vault_root(base),) if nv else (), kind=".novault" if nv else "")
         changed = [x for x in errors if x.endswith("changed while it was read")]
         errors = [x for x in errors if x not in changed]
-        if (errors or nv) and not any(a.startswith(("vault/", "backups/")) for a in offsite_list(cipher, key, out, links=True)):
+        held = offsite_list(cipher, key, out, links=True)   # read back once more: what the new copy really holds
+        if not any(a.startswith(("vault/", "backups/")) for a in held):
             out.unlink()                                 # nothing useful was readable: never pass it off as a copy
             side = out.with_name(out.name + ".sha256")
             if side.exists():
@@ -1832,9 +1840,21 @@ class Mothership:
             short.append(f"{vr}: no vault to copy")     # a copy meant to hold the vault but without it
         if short:                                       # a copy with the vault where part of the vault is missing
             self.say(f"WARN off-site copy: the vault is missing or partly unreadable in this copy ({len(short)} path(s)): older copies are kept")
+        # an older copy goes only when the new one read back complete and holds every part the older one held
+        # (the vault, base-state, each backup folder): a copy that lost a part never pushes out one that had it
+        parts = offsite_parts(held)
         for old in ([] if changed or short else arcs[:-keep]):   # a copy with a file that changed while read, or
             # with part of the vault missing, replaces nothing
             if old == out:                              # never the copy just written, whatever the file times say
+                continue
+            try:
+                gone = offsite_parts(offsite_list("age" if old.name.endswith(".age") else "openssl", key, old,
+                                                  links=True)) - parts
+            except (Fail, OSError):
+                self.say(f"WARN off-site copy: {old.name} cannot be read with {key}: kept")
+                continue
+            if gone:
+                self.say(f"WARN off-site copy: {old.name} kept: the new copy lacks {', '.join(sorted(gone))}")
                 continue
             old.unlink()
             side = old.with_name(old.name + ".sha256")

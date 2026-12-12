@@ -2053,6 +2053,19 @@ class OffsiteTests(Base):
         self.assertIn("no file of the backups could be copied", out)
         self.assertEqual(self.archives(), good)
 
+    def test_a_copy_that_lacks_a_part_the_older_one_held_never_pushes_it_out(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite", "--no-vault", "--keep", 1)
+        good = self.archives()
+        shutil.rmtree(self.base / ".brain/backups")            # a backup folder that the older copy held is gone
+        out = self.ms("offsite", "--no-vault", "--keep", 1)
+        self.assertIn("the new copy lacks backups/base-brain-backups", out)
+        for a in good:
+            self.assertTrue(a.is_file())
+        self.ms("offsite", "--no-vault", "--keep", 1)           # same parts as the copy before it: that one goes
+        self.assertEqual(len(self.archives()), 2)
+
     def test_retention_is_per_base_and_never_deletes_the_copy_just_written(self):
         self.ms("--yes")
         self.fill()
