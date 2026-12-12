@@ -1881,6 +1881,110 @@ class OffsiteTests(Base):
         self.assertIn("no file of the backups could be copied", out)
         self.assertEqual(self.archives(), good)
 
+    def scan(self, root):
+        """All the text of the regular files under root (a vault secret that got in would show here)."""
+        return "".join(f.read_text(errors="replace") for f in Path(root).rglob("*") if f.is_file() and not f.is_symlink())
+
+    def test_no_vault_never_follows_or_copies_links_into_the_vault(self):
+        self.ms("--yes")
+        self.fill()
+        cred = self.vault / "claude/.credentials.json"
+        b = self.base / ".brain/backups/connect-new"
+        os.symlink(cred, b / "link-file")                     # (a) a link to a vault file and one to the vault folder
+        os.symlink(self.vault / "claude", b / "link-dir")
+        os.link(cred, b / "hard.json")                        # (b) a hard link: another name of the same secret
+        (b / "sub").mkdir()
+        os.link(cred, b / "sub/hard2.json")
+        proj = self.base / "projects.json"                    # a registry file of the base that is a link into the vault
+        proj.write_text("{}")
+        proj.unlink()
+        os.symlink(cred, proj)
+        out = self.ms("offsite", "--no-vault")
+        dest = self.tmp / "r"
+        self.ms("offsite", "--restore", self.archives()[0], "--to", dest)
+        self.assertNotIn(VAULT_TEXT, self.scan(dest))
+        for gone in ("link-file", "link-dir", "hard.json", "sub/hard2.json"):
+            self.assertFalse((dest / "backups/base-brain-backups/connect-new" / gone).exists(), gone)
+        self.assertFalse((dest / "base-state/projects.json").exists())
+        self.assertEqual((dest / "backups/base-brain-backups/connect-new/settings.json").read_text(), "NEW")
+        self.assertNotIn("WARN", out)
+
+    def test_retention_is_per_base_and_never_deletes_the_copy_just_written(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite")
+        self.off.mkdir(exist_ok=True)
+        other = self.off / "offsite-another-base-20200101-000000.tar.gz.enc"
+        other.write_bytes(b"x")
+        readme = self.off / "README.txt"
+        readme.write_text("keep")
+        os.utime(other, (1000, 1000))
+        self.ms("offsite", "--no-vault", "--keep", 1)
+        self.assertTrue(other.is_file())                      # another base's copy: not counted, not deleted
+        self.assertTrue(readme.is_file())
+        mine = [a for a in self.archives() if "skeleton-base-home" in a.name]
+        self.assertEqual(len(mine), 2)                        # the hand copy with the vault is kept beside the daily one
+        future = self.off / "offsite-skeleton-base-home-20990101-000000.tar.gz.enc"
+        future.write_bytes(b"x")
+        os.utime(future, (4102444800, 4102444800))            # an older copy with a mtime in the future
+        out = self.ms("offsite", "--no-vault", "--keep", 1)
+        self.assertIn("off-site copy:", out)
+        newest = [a for a in self.archives() if "-novault-" in a.name]
+        self.assertTrue(newest)
+        cfg = json.loads((self.home / ".local/share/the-mothership/offsite.json").read_text())
+        self.assertTrue((self.off / cfg["last"]["archive"]).is_file())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_an_unreadable_backup_root_is_listed_and_the_other_roots_go_on(self):
+        self.ms("--yes")
+        self.fill()
+        root = self.base / ".brain/backups"
+        os.chmod(root, 0)
+        try:
+            out = self.ms("offsite", "--no-vault")
+        finally:
+            os.chmod(root, 0o700)
+        self.assertIn("left out: ", out)
+        self.assertIn("cannot be read", out)
+        self.assertIn("backups/base-frugal-bridge-backup", out) if (self.base / ".frugal-bridge/backup").is_dir() else None
+        self.assertTrue(self.archives())
+
+    def test_a_legacy_archive_name_that_looks_no_vault_still_restores_with_the_other_key(self):
+        self.ms("--yes")
+        self.fill()
+        self.ms("offsite")                                    # the normal key
+        self.ms("offsite", "--no-vault")                      # makes the no-vault key too
+        a = [x for x in self.archives() if "-novault-" not in x.name][0]
+        fake = a.with_name(a.name.replace("skeleton-base-home-", "skeleton-base-home-novault-", 1))
+        a.rename(fake)
+        (a.with_name(a.name + ".sha256")).rename(fake.with_name(fake.name + ".sha256"))   # a legacy copy of a base that is called ...-novault
+        dest = self.tmp / "r"
+        self.ms("offsite", "--restore", fake, "--to", dest)
+        self.assertEqual(json.loads((dest / "vault/claude/.credentials.json").read_text())["value"], VAULT_TEXT)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_every_skipped_path_is_printed_and_the_config_keeps_a_capped_list_and_the_count(self):
+        self.ms("--yes")
+        self.fill()
+        d = self.base / ".brain/backups/connect-new/many"
+        d.mkdir()
+        files = []
+        for i in range(210):
+            f = d / f"f{i:03d}.txt"
+            f.write_text("x")
+            os.chmod(f, 0)
+            files.append(f)
+        try:
+            out = self.ms("offsite", "--no-vault")
+        finally:
+            for f in files:
+                os.chmod(f, 0o600)
+        self.assertEqual(out.count("! skipped: "), 210)
+        self.assertNotIn("  ! ... and", out)
+        cfg = json.loads((self.home / ".local/share/the-mothership/offsite.json").read_text())
+        self.assertEqual(cfg["last"]["skipped"], 210)
+        self.assertEqual(len(cfg["last"]["unreadable"]), 50)
+
     def test_the_plan_shows_the_vault_excluded_with_no_vault(self):
         self.ms("--yes")
         self.fill()

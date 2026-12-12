@@ -736,13 +736,26 @@ def offsite_plan(base, st, max_bytes, skip=(), vault=True):
              ("home-" + BACKUPS_DIR, home() / BACKUPS_DIR)]
     room = max_bytes
     for label, r in roots:
-        if not r.is_dir() or any(inside(s, r) for s in skip):
+        try:
+            if not r.is_dir() or any(inside(s, r) for s in skip):
+                continue
+            kids, stamps = [], {}
+            for k in r.iterdir():
+                if k.is_symlink() or k.name.startswith("."):
+                    continue
+                try:
+                    stamps[k] = k.stat().st_mtime_ns
+                except OSError as e:
+                    left_out.append(f"{k}: cannot be read ({e.strerror or e}): skipped")
+                    continue
+                kids.append(k)
+            if not kids:
+                continue
+            newest = max(kids, key=lambda k: (stamps[k], k.name))
+            size = tree_bytes(newest, () if vault else (v,))
+        except OSError as e:
+            left_out.append(f"{r}: cannot be read ({e.strerror or e}): skipped")
             continue
-        kids = [k for k in r.iterdir() if not k.is_symlink() and not k.name.startswith(".")]
-        if not kids:
-            continue
-        newest = max(kids, key=lambda k: (k.stat().st_mtime_ns, k.name))
-        size = tree_bytes(newest, () if vault else (v,))
         if size > room:
             left_out.append(f"{r}: newest entry {newest.name} is {size / 1e6:.1f} MB, over what is left of the cap "
                             f"({room / 1e6:.1f} MB): not copied")
@@ -769,8 +782,33 @@ class _Exact:
 
 def tar_add(tar, src, arc, names, errors, exclude=()):
     """Add a file or a folder under the name arc. Links stay links; a file that cannot be read is noted, not fatal."""
+    vino = []
+
+    def vault_inode(pth):
+        """True when pth is a hard link of a file in an excluded folder (same device and inode). Only files with more
+        than one link are asked; the excluded folder is stat'ed (never opened) once, and only when it can be."""
+        if not vino:
+            seen = set()
+            for x in exclude:
+                for cur, _d, fs in os.walk(x, onerror=lambda e: None):
+                    for f in fs:
+                        try:
+                            q = os.lstat(os.path.join(cur, f))
+                        except OSError:
+                            continue
+                        seen.add((q.st_dev, q.st_ino))
+            vino.append(seen)
+        try:
+            q = os.lstat(pth)
+        except OSError:
+            return False
+        return (q.st_dev, q.st_ino) in vino[0]
+
     def one(pth, name):
         try:
+            if exclude and os.path.isfile(pth) and not os.path.islink(pth) and os.lstat(pth).st_nlink > 1 \
+                    and vault_inode(pth):
+                return                                  # a hard link of a vault file: same secret, other name
             ti = tar.gettarinfo(str(pth), arcname=name)
             if ti is None:
                 return                                  # a socket or the like
@@ -1681,10 +1719,19 @@ class Mothership:
                 base = self.resolve_base(False)
             except Fail:
                 base = Path(os.path.expanduser(DEFAULT_BASE))
-            return self.offsite_restore(base, Path(os.path.abspath(os.path.expanduser(
-                self.a.passphrase_file or offsite_cfg().get("novault_key" if is_novault(Path(self.a.restore).name, base.name)
-                                                           else "key") or (OFFSITE_KEY_NV if is_novault(
-                    Path(self.a.restore).name, base.name) else OFFSITE_KEY)))))
+            oc = offsite_cfg()
+            ex = lambda x: Path(os.path.abspath(os.path.expanduser(x)))
+            if self.a.passphrase_file:
+                return self.offsite_restore(base, ex(self.a.passphrase_file))
+            normal, nv = ex(oc.get("key") or OFFSITE_KEY), ex(oc.get("novault_key") or OFFSITE_KEY_NV)
+            cands = [nv, normal] if is_novault(Path(self.a.restore).name, base.name) else [normal, nv]
+            cands = [k for i, k in enumerate(cands) if k.is_file() and k not in cands[:i]] or cands[:1]
+            for i, k in enumerate(cands):                # a legacy name can be ambiguous: the other key gets a try
+                try:
+                    return self.offsite_restore(base, k)
+                except Fail as e:
+                    if i == len(cands) - 1 or "could not be" not in str(e):
+                        raise
         base = self.resolve_base(False)
         if not base.is_dir():
             raise Fail(f"{base} does not exist")
@@ -1742,17 +1789,18 @@ class Mothership:
             side = out.with_name(out.name + ".sha256")
             if side.exists():
                 side.unlink()
-            for x in errors[:20]:
+            for x in errors:
                 self.say(f"  ! skipped: {x}")
             raise Fail(f"no file of the backups could be copied ({len(errors)} unreadable, listed above; or they hold "
                        "nothing but the vault); the archive was removed and older copies were kept")
-        arcs = offsite_archives(d)
+        mine_re = re.compile(rf"^offsite-{re.escape(base.name)}(?:-novault)?-\d{{8}}-\d{{6}}(?:-\d+)?\.tar\.gz\.(enc|age)$")
+        arcs = [a for a in offsite_archives(d) if mine_re.match(a.name)]     # other bases' copies are never counted
         keep_vault = None                                # a hand-made copy with the vault outlives daily no-vault ones
         if nv:
             withv = [a for a in arcs if not is_novault(a.name, base.name)]
             keep_vault = withv[-1] if withv else None
         for old in arcs[:-keep]:
-            if old == keep_vault:
+            if old == keep_vault or old == out:         # never the copy just written, whatever the file times say
                 continue
             old.unlink()
             side = old.with_name(old.name + ".sha256")
@@ -1777,10 +1825,8 @@ class Mothership:
         if errors:
             self.say(f"WARN off-site copy: {len(errors)} file(s) could not be read and were skipped (the rest of the copy "
                      "is complete and was read back):")
-            for x in errors[:200]:
+            for x in errors:                            # all of them: the journal is where they are read
                 self.say(f"  ! skipped: {x}")
-            if len(errors) > 200:
-                self.say(f"  ! ... and {len(errors) - 200} more")
         for x in changed[:20]:
             self.say(f"  ! kept, but changed while it was read: {x[:-len(': changed while it was read')]}")
         self.restore_page(base, d, key, cipher)
