@@ -1924,6 +1924,8 @@ class OffsiteTests(Base):
         self.assertTrue(readme.is_file())
         mine = [a for a in self.archives() if "skeleton-base-home" in a.name]
         self.assertEqual(len(mine), 2)                        # the hand copy with the vault is kept beside the daily one
+        self.assertIn("Kept in the folder: 1 of at most 1", self.ms("offsite", "--no-vault", "--keep", 1))
+        self.assertEqual(len([x for x in self.archives() if "-novault-" not in x.name and "another" not in x.name]), 1)
         future = self.off / "offsite-skeleton-base-home-20990101-000000.tar.gz.enc"
         future.write_bytes(b"x")
         os.utime(future, (4102444800, 4102444800))            # an older copy with a mtime in the future
@@ -1946,6 +1948,16 @@ class OffsiteTests(Base):
             os.chmod(root, 0o700)
         self.assertIn("left out: ", out)
         self.assertIn("cannot be read", out)
+        os.chmod(root, 0)
+        try:                                                  # every root unreadable: the reason is still shown
+            for d in (self.base / ".frugal-bridge/backup", self.base / ".base-folder/backup", self.home / "skeleton-base-backups",
+                      self.home / ".frugal-bridge/backup"):
+                if d.is_dir():
+                    shutil.rmtree(d)
+            out2 = self.ms("offsite", "--no-vault", rc=2)
+        finally:
+            os.chmod(root, 0o700)
+        self.assertIn("nothing to copy", out2)
         self.assertIn("backups/base-frugal-bridge-backup", out) if (self.base / ".frugal-bridge/backup").is_dir() else None
         self.assertTrue(self.archives())
 

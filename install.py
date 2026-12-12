@@ -1777,8 +1777,9 @@ class Mothership:
                                          encoding="utf-8")
         items, left_out = offsite_plan(base, st, max_mb * 1000 * 1000, skip=(d,), vault=not self.a.no_vault)
         if not any(arc == "vault" or arc.startswith("backups/") for arc, _ in items):
-            raise Fail("nothing to copy: no backup folder with an entry" if self.a.no_vault else
-                       f"nothing to copy: no vault at {vault_root(base)} and no backup folder with an entry")
+            raise Fail(("nothing to copy: no backup folder with an entry" if self.a.no_vault else
+                        f"nothing to copy: no vault at {vault_root(base)} and no backup folder with an entry")
+                       + "".join(f"\n  - left out: {x}" for x in left_out))
         nv = bool(self.a.no_vault)
         out, n, errors = offsite_build(items, left_out, d, base.name + ("-novault" if nv else ""), cipher, key,
                                        exclude=(vault_root(base),) if nv else ())
@@ -1794,13 +1795,11 @@ class Mothership:
             raise Fail(f"no file of the backups could be copied ({len(errors)} unreadable, listed above; or they hold "
                        "nothing but the vault); the archive was removed and older copies were kept")
         mine_re = re.compile(rf"^offsite-{re.escape(base.name)}(?:-novault)?-\d{{8}}-\d{{6}}(?:-\d+)?\.tar\.gz\.(enc|age)$")
-        arcs = [a for a in offsite_archives(d) if mine_re.match(a.name)]     # other bases' copies are never counted
-        keep_vault = None                                # a hand-made copy with the vault outlives daily no-vault ones
-        if nv:
-            withv = [a for a in arcs if not is_novault(a.name, base.name)]
-            keep_vault = withv[-1] if withv else None
+        # only this base's copies of the same kind (with or without the vault) are counted and pruned: daily
+        # no-vault copies never push out a copy that holds the vault, and other bases' copies are never touched
+        arcs = [a for a in offsite_archives(d) if mine_re.match(a.name) and is_novault(a.name, base.name) == nv]
         for old in arcs[:-keep]:
-            if old == keep_vault or old == out:         # never the copy just written, whatever the file times say
+            if old == out:                              # never the copy just written, whatever the file times say
                 continue
             old.unlink()
             side = old.with_name(old.name + ".sha256")
@@ -1817,7 +1816,7 @@ class Mothership:
                         "no_vault": bool(self.a.no_vault)}}
         write_if_changed(mothership_home() / OFFSITE_CFG, dump(cfg))
         self.say(f"off-site copy: {out} ({n} files, {out.stat().st_size / 1e6:.1f} MB, {cipher}, mode 600; read back "
-                 f"with the passphrase file: complete). Kept in the folder: {min(len(arcs), keep)} of at most {keep}.")
+                 f"with the passphrase file: complete). Kept in the folder: {len([a for a in arcs if a.exists()])} of at most {keep} (this kind).")
         for arc, src in items:
             self.say(f"  + {arc}  <-  {src}")
         for x in left_out:
