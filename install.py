@@ -654,8 +654,11 @@ def offsite_cfg():
     return c if isinstance(c, dict) else {}
 
 
-def is_novault(name):
-    """True for an archive made with --no-vault (its name has -novault- right before the date)."""
+def is_novault(name, base=None):
+    """True for an archive made with --no-vault (its name has -novault- right before the date). `base` (the base
+    folder's name) keeps a base that is itself called x-novault from making every copy of it look like one."""
+    if base and re.match(rf"offsite-{re.escape(str(base))}-\d{{8}}-\d{{6}}", str(name)):
+        return False
     return bool(re.search(r"-novault-\d{8}-\d{6}(?:-\d+)?\.tar\.gz\.(enc|age)$", str(name)))
 
 
@@ -696,10 +699,10 @@ def tree_bytes(p, exclude=()):
     if p.is_file():
         return p.stat().st_size
     n = 0
+    if any(inside(p, x) for x in exclude):
+        return 0
     for cur, dirs, files in os.walk(p):
-        if any(inside(cur, x) for x in exclude):
-            dirs[:] = []
-            continue
+        dirs[:] = [d for d in dirs if not any(inside(os.path.join(cur, d), x) for x in exclude)]   # never listed
         for f in files:
             try:
                 st = os.lstat(os.path.join(cur, f))
@@ -1669,7 +1672,7 @@ class Mothership:
         keep = self.a.keep if self.a.keep is not None else int(c.get("keep") or OFFSITE_KEEP)
         if mx < 0 or keep < 1:
             raise Fail("--max-mb must be 0 or more and --keep 1 or more")
-        return d, key, self.a.cipher or c.get("cipher"), mx, keep
+        return d, key, self.a.cipher or c.get("novault_cipher" if self.a.no_vault else "cipher"), mx, keep
 
     def offsite(self):
         import time
@@ -1679,8 +1682,9 @@ class Mothership:
             except Fail:
                 base = Path(os.path.expanduser(DEFAULT_BASE))
             return self.offsite_restore(base, Path(os.path.abspath(os.path.expanduser(
-                self.a.passphrase_file or offsite_cfg().get("novault_key" if is_novault(self.a.restore) else "key")
-                or (OFFSITE_KEY_NV if is_novault(self.a.restore) else OFFSITE_KEY)))))
+                self.a.passphrase_file or offsite_cfg().get("novault_key" if is_novault(Path(self.a.restore).name, base.name)
+                                                           else "key") or (OFFSITE_KEY_NV if is_novault(
+                    Path(self.a.restore).name, base.name) else OFFSITE_KEY)))))
         base = self.resolve_base(False)
         if not base.is_dir():
             raise Fail(f"{base} does not exist")
@@ -1745,7 +1749,7 @@ class Mothership:
         arcs = offsite_archives(d)
         keep_vault = None                                # a hand-made copy with the vault outlives daily no-vault ones
         if nv:
-            withv = [a for a in arcs if not is_novault(a.name)]
+            withv = [a for a in arcs if not is_novault(a.name, base.name)]
             keep_vault = withv[-1] if withv else None
         for old in arcs[:-keep]:
             if old == keep_vault:
@@ -1757,7 +1761,9 @@ class Mothership:
         oc = offsite_cfg()
         kk = {"novault_key": str(key), **({"key": oc["key"]} if oc.get("key") else {})} if nv else \
             {"key": str(key), **({"novault_key": oc["novault_key"]} if oc.get("novault_key") else {})}
-        cfg = {"dir": str(d), **kk, "cipher": cipher, "max_mb": max_mb, "keep": keep, "base": str(base),
+        cc = {"novault_cipher": cipher, **({"cipher": oc["cipher"]} if oc.get("cipher") else {})} if nv else \
+            {"cipher": cipher, **({"novault_cipher": oc["novault_cipher"]} if oc.get("novault_cipher") else {})}
+        cfg = {"dir": str(d), **kk, **cc, "max_mb": max_mb, "keep": keep, "base": str(base),
                "last": {"archive": out.name, "time": int(time.time()), "files": n, "bytes": out.stat().st_size,
                         "left_out": left_out, "unreadable": errors[:50], "skipped": len(errors),
                         "no_vault": bool(self.a.no_vault)}}
@@ -2387,8 +2393,11 @@ class Mothership:
         c = offsite_cfg()
         if c.get("dir"):
             arcs = offsite_archives(c["dir"])
-            self.say(f"off-site copy: {c['dir']} ({len(arcs)} archive(s), {c.get('cipher')}"
-                     + (f", newest {arcs[-1].name}" if arcs else "") + f"); passphrase file {c.get('key')}; daily timer "
+            nvn = bool(arcs) and is_novault(arcs[-1].name, Path(c.get("base") or "").name)
+            self.say(f"off-site copy: {c['dir']} ({len(arcs)} archive(s), "
+                     f"{c.get('novault_cipher' if nvn else 'cipher') or c.get('cipher')}"
+                     + (f", newest {arcs[-1].name}" if arcs else "") + "); passphrase file "
+                     + str(c.get("novault_key" if nvn else "key") or c.get("key")) + "; daily timer "
                      + ("enabled" if OFFSITE_TIMER in (sd.get("own_enabled") or []) else "not enabled")
                      + (f"; last copy skipped {c['last']['skipped']} unreadable file(s)"
                         if isinstance(c.get("last"), dict) and c["last"].get("skipped") and
