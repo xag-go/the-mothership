@@ -1860,7 +1860,7 @@ class OffsiteTests(Base):
         self.assertTrue(m.is_novault("offsite-b+novault-20261212-010101.tar.gz.enc"))
         self.assertFalse(m.is_novault("offsite-my+novault-base-20261212-010101.tar.gz.enc"))
         self.assertFalse(m.is_novault("offsite-my+novault-20261212-010101.tar.gz.enc", "my+novault"))
-        self.assertTrue(m.is_novault("offsite-my+novault-novault-20261212-010101.tar.gz.enc", "my+novault"))
+        self.assertTrue(m.is_novault("offsite-my+novault+novault-20261212-010101.tar.gz.enc", "my+novault"))
         # a newest backup that holds only the vault: nothing useful, so no copy replaces the older ones
         self.ms("offsite")
         good = self.archives()
