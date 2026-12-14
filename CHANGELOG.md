@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.3.2 (2026-12-14)
+- Vendors Skeleton Base 1.8.26 (5dfffb2): the plans register (`wiki/plans.md`) follows the plan files. The generated-pages run rewrites it only when its text would change (a plan's NOW Left or status, or a new or closed plan), never for a date line alone, and an error in that step never stops the daily run. Frugal-Bridge unchanged.
+
 ## v1.3.1 (2026-12-14)
 - The off-site copy now takes one night from a backup folder that keeps dated nights (for example backups/hermes-db/2026-12-13), not the whole folder. Before, a folder of 3 nights went over the cap and no night was copied at all.
 
