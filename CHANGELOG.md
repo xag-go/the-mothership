@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.3.1 (2026-12-14)
+- The off-site copy now takes one night from a backup folder that keeps dated nights (for example backups/hermes-db/2026-12-13), not the whole folder. Before, a folder of 3 nights went over the cap and no night was copied at all.
+
 ## v1.3.0 (2026-12-12)
 - The off-site copy has a new flag, `install.py offsite --no-vault`: the vault is left out of the archive and is never read. The daily unit the installer writes now always passes it. Why: the user that runs the daily copy is not meant to read the vault, and the passphrase file is readable by that user, so a vault inside the archive would be a secret leak. A copy you start by hand without the flag still includes the vault, and restore works for archives with and without it.
 - A file that cannot be read while packing the off-site copy (permission denied, for example) no longer fails the whole run after the copy was made. It is skipped and listed with its path and reason in a `WARN` line (so it shows in the journal), the count is saved in `offsite.json`, and the run exits 0 when the archive was written and read back complete.
