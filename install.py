@@ -731,11 +731,30 @@ def tree_bytes(p, exclude=()):
     return n
 
 
+DATED = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def newest_night(entry):
+    """A backup entry that is itself a store of dated nights (backups/hermes-db/2026-12-13/, ...): its newest night
+    (by name), so the copy holds one night, not every night the store keeps. Only when every child is a folder named
+    YYYY-MM-DD...; any other entry: None (it is sent whole)."""
+    try:
+        if entry.is_symlink() or not entry.is_dir():
+            return None
+        kids = [k for k in entry.iterdir() if not k.name.startswith(".")]
+        # every child a real folder named by date: dated FILES (one backup in parts, daily logs) are sent whole
+        if not kids or any(k.is_symlink() or not k.is_dir() or not DATED.match(k.name) for k in kids):
+            return None
+        return max(kids, key=lambda k: (k.name, k.stat().st_mtime_ns))     # the date in the name decides, not mtime
+    except OSError:
+        return None
+
+
 def offsite_plan(base, st, max_bytes, skip=(), vault=True):
     """What goes into one archive: [(name in the archive, path)], and [text] for what was left out. The vault whole;
-    the base's small registry files; from each backup folder only its newest entry, while the cap allows. Never
-    the base itself: its notes are synced and in git already. vault=False (--no-vault): the vault is left out
-    on purpose and never read."""
+    the base's small registry files; from each backup folder only its newest entry (a store of dated nights: its
+    newest night), while the cap allows. Never the base itself: its notes are synced and in git already.
+    vault=False (--no-vault): the vault is left out on purpose and never read."""
     base = Path(base)
     items, left_out = [], []
     v = vault_root(base)
@@ -771,16 +790,19 @@ def offsite_plan(base, st, max_bytes, skip=(), vault=True):
             if not kids:
                 continue
             newest = max(kids, key=lambda k: (stamps[k], k.name))
+            night = newest_night(newest)
+            arc = f"{newest.name}/{night.name}" if night else newest.name
+            newest = night or newest
             size = tree_bytes(newest, () if vault else (v,))
         except OSError as e:
             left_out.append(f"{r}: cannot be read ({e.strerror or e}): skipped")
             continue
         if size > room:
-            left_out.append(f"{r}: newest entry {newest.name} is {size / 1e6:.1f} MB, over what is left of the cap "
+            left_out.append(f"{r}: newest entry {arc} is {size / 1e6:.1f} MB, over what is left of the cap "
                             f"({room / 1e6:.1f} MB): not copied")
             continue
         room -= size
-        items.append((f"backups/{label}/{newest.name}", newest))
+        items.append((f"backups/{label}/{arc}", newest))
     return items, left_out
 
 

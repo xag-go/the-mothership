@@ -2243,6 +2243,48 @@ class OffsiteTests(Base):
         items, left = m.offsite_plan(self.base, st, 10**9)
         self.assertIn(("vault", self.vault), items)
 
+    def test_a_folder_of_dated_nights_sends_only_its_newest_night(self):
+        # backups/hermes-db keeps 3 nights (2026-12-11/..); the whole folder is over the cap, one night is not
+        self.ms("--yes")
+        self.fill()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ms_install_nights", REPO / "install.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        m.home = lambda: self.home
+        st = {"frugal_home": str(self.home / "no-frugal-home")}
+        store = self.base / "backups" / "zz-db"
+        for i, day in enumerate(["2026-12-11", "2026-12-12", "2026-12-13"]):
+            (store / day).mkdir(parents=True)
+            (store / day / "state.db.gz").write_bytes(b"x" * 4000)
+            os.utime(store / day, (1000 + i, 1000 + i))
+        os.utime(store, (5000, 5000))                     # the store is the newest entry of backups/
+        items, left = m.offsite_plan(self.base, st, 6000, vault=False)
+        names = dict(items)
+        self.assertEqual(names.get("backups/base-backups/zz-db/2026-12-13"), store / "2026-12-13")
+        self.assertFalse([a for a in names if a.endswith("/zz-db")])
+        self.assertFalse([x for x in left if "zz-db" in x])
+        # a normal folder entry (not dated nights) is still sent whole
+        plain = self.base / "backups" / "zz-plain"
+        (plain / "inner").mkdir(parents=True)
+        (plain / "inner" / "f").write_bytes(b"y" * 10)
+        os.utime(plain, (6000, 6000))
+        items, left = m.offsite_plan(self.base, st, 6000, vault=False)
+        self.assertEqual(dict(items).get("backups/base-backups/zz-plain"), plain)
+        # the name decides the newest night, not mtime (an old night touched later stays old)
+        os.utime(store / "2026-12-11", (9000, 9000))
+        os.utime(store, (9500, 9500))
+        items, left = m.offsite_plan(self.base, st, 6000, vault=False)
+        self.assertEqual(dict(items).get("backups/base-backups/zz-db/2026-12-13"), store / "2026-12-13")
+        # dated FILES (one backup in parts) are not nights: the folder is sent whole, no part dropped
+        parts = self.base / "backups" / "zz-parts"
+        parts.mkdir()
+        (parts / "2026-12-13-state.db.gz").write_bytes(b"a")
+        (parts / "2026-12-13-config.tgz").write_bytes(b"b")
+        os.utime(parts, (9900, 9900))
+        items, left = m.offsite_plan(self.base, st, 6000, vault=False)
+        self.assertEqual(dict(items).get("backups/base-backups/zz-parts"), parts)
+
     def test_keeps_the_newest_archives_and_the_first_runs_choices(self):
         self.ms("--yes")
         self.fill()
