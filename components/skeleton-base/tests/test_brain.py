@@ -12215,3 +12215,324 @@ class QuietPathsAreLocal(unittest.TestCase):
         self.assertEqual(copy.deepcopy(q), q)
         for p in (B.pathlib.Path.home(), B.pathlib.Path.cwd(), q.parent, q.with_name("y"), q.resolve()):
             self.assertIs(type(p), type(q))
+
+
+class PlansRegisterTests(HomeBase):
+    """1.8.26: daily_pages keeps wiki/plans.md current, and writes it only when its text would change."""
+
+    def register(self):
+        return (self.base / "wiki" / "plans.md").read_text()
+
+    def test_plan_edit_reaches_the_register_on_the_next_daily_run_and_no_change_no_write(self):
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        self.assertIn("- plans/alpha.md | doing", self.register())
+        self.assertIn("| left: 1 |", self.register())
+        plan.write_text(plan_text("doing", left=""))            # the NOW Left is cleared by hand
+        B.daily_pages(self.base)
+        self.assertIn("| left: 0 |", self.register())
+        self.assertNotIn("| left: 1 |", self.register())
+        reg = self.base / "wiki" / "plans.md"
+        os.utime(reg, (1000, 1000))                             # an old mtime: any rewrite would move it
+        B.daily_pages(self.base)
+        self.assertEqual(reg.stat().st_mtime, 1000)
+
+    # ---- 1.8.26: Codex review of dafe973 (red first)
+    def test_a_non_utf8_plan_does_not_abort_the_daily_run(self):
+        """Codex #1: a plan that is not UTF-8 must not raise out of daily_pages (it runs in every watch cycle)."""
+        plan = self.base / "plans" / "bad.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_bytes(b"# bad \xff\xfe\n\n## NOW\n- Left: x\n")
+        B.daily_pages(self.base)
+        self.assertIn("plans/bad.md", self.register())
+
+    def test_a_failing_register_does_not_stop_the_daily_run(self):
+        """Codex #1: any error in the register step is caught; the rest of the cycle still runs."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        with mock.patch.object(B, "plans_text", side_effect=RuntimeError("boom")):
+            B.daily_pages(self.base)
+        self.assertTrue((self.base / "wiki" / "products.md").is_file())
+
+    def test_a_date_only_change_does_not_rewrite_the_register(self):
+        """Codex #3: the updated date alone (midnight) is no change: no write, mtime kept."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        reg = self.base / "wiki" / "plans.md"
+        os.utime(reg, (1000, 1000))
+        with mock.patch.object(B, "today", return_value="2999-01-01"):
+            B.daily_pages(self.base)
+        self.assertEqual(reg.stat().st_mtime, 1000)
+
+    def test_a_base_with_no_plans_gets_no_register(self):
+        """Codex #3: no plans and no register yet: write nothing."""
+        for d in ("plans", "projects"):
+            p = self.base / d
+            if p.is_dir():
+                for f in p.rglob("*.md"):
+                    f.unlink()
+        B.daily_pages(self.base)
+        self.assertFalse((self.base / "wiki" / "plans.md").exists())
+
+    def test_unchanged_plans_are_not_parsed_again(self):
+        """Codex #4: a cycle with no plan change does not rebuild the register text."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        with mock.patch.object(B, "plans_text", wraps=B.plans_text) as spy:
+            B.daily_pages(self.base)
+        self.assertEqual(spy.call_count, 0)
+
+    def test_watch_commits_the_register_text_the_generator_wrote(self):
+        """Codex #2: a session save right after the generator's write is not committed as generated."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        real_write = B.atomic_write
+
+        def racing(p, text):
+            real_write(p, text)
+            if pathlib.Path(p) == self.base / "wiki" / "plans.md":
+                real_write(p, text + "SESSION SAVE\n")
+        with mock.patch.object(B, "atomic_write", racing):
+            B.watch_once(self.base, connect=False)
+        self.assertNotIn("SESSION SAVE", git(self.base, "show", "HEAD:wiki/plans.md"))
+
+    # ---- 1.8.26: Codex round 2 on 14251c8 (red first)
+    def test_a_renamed_project_folder_with_its_plan_is_seen(self):
+        """Codex r2 #1: a project folder renamed (its PLAN.md keeps mtime and count) must rebuild the register."""
+        pj = self.base / "projects" / "app"
+        pj.mkdir(parents=True, exist_ok=True)
+        (pj / "PLAN.md").write_text(plan_text("doing", left="one", project="app"))
+        B.daily_pages(self.base)
+        self.assertIn("projects/app/PLAN.md", self.register())
+        os.rename(pj, self.base / "projects" / "app2")
+        B.daily_pages(self.base)
+        self.assertIn("projects/app2/PLAN.md", self.register())
+        self.assertNotIn("projects/app/PLAN.md", self.register())
+
+    def test_a_future_dated_plan_does_not_hide_an_edit_to_another(self):
+        """Codex r2 #1: a plan with a future mtime must not mask a later edit of another plan."""
+        a = self.base / "plans" / "alpha.md"
+        b = self.base / "plans" / "beta.md"
+        a.parent.mkdir(parents=True, exist_ok=True)
+        a.write_text(plan_text("doing", left="one"))
+        b.write_text(plan_text("doing", left="x"))
+        os.utime(a, (4102444800, 4102444800))                   # year 2100
+        B.daily_pages(self.base)
+        b.write_text(plan_text("doing", left="x; y; z"))
+        B.daily_pages(self.base)
+        self.assertIn("| left: 3 |", self.register())
+
+    def test_a_new_utc_day_reparses_the_plans_once(self):
+        """Codex r2 #2: inferred statuses age with the day, so the cache re-parses once per UTC day."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        reg = self.base / "wiki" / "plans.md"
+        os.utime(reg, (1000, 1000))
+        with mock.patch.object(B, "plans_text", wraps=B.plans_text) as spy, \
+                mock.patch.object(B, "plans_day", return_value="2999-01-01"):
+            B.daily_pages(self.base)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(reg.stat().st_mtime, 1000)              # same text but the date: no write
+
+    def test_a_register_whose_commit_failed_is_committed_by_a_later_watch(self):
+        """Codex r2 #3: the register written by a run whose commit failed is committed by the next watch run."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)                                 # written, and no commit happens here
+        B.watch_once(self.base, connect=False)
+        self.assertIn("plans/alpha.md", git(self.base, "show", "HEAD:wiki/plans.md"))
+        state = json.loads((self.base / B.PLANS_STAMP).read_text())
+        self.assertIsNone(state.get("pending"))
+
+    def test_a_session_save_over_a_pending_register_is_never_committed(self):
+        """Codex r2 #3 guard: the pending register changed by someone else is not committed as generated."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)
+        reg = self.base / "wiki" / "plans.md"
+        reg.write_text(reg.read_text() + "SESSION SAVE\n")
+        B.watch_once(self.base, connect=False)
+        self.assertNotIn("SESSION SAVE", git(self.base, "show", "HEAD:wiki/plans.md") if (
+            subprocess.run(["git", "-C", str(self.base), "cat-file", "-e", "HEAD:wiki/plans.md"]).returncode == 0)
+            else "")
+        self.assertIn("SESSION SAVE", reg.read_text())
+
+    # ---- 1.8.26: Codex round 3 on ab57288 (red first)
+    def test_a_save_between_the_pending_check_and_the_commit_is_not_committed(self):
+        """Codex r3 #1: the pending text is verified at the moment it is read for the commit, never before."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)                                 # written, pending, not committed
+        real = B.plans_pending
+
+        def then_a_session_saves(base):
+            got = real(base)
+            reg = pathlib.Path(base) / "wiki" / "plans.md"
+            if got:
+                reg.write_text(reg.read_text() + "SESSION SAVE\n")
+            return got
+        with mock.patch.object(B, "plans_pending", side_effect=then_a_session_saves):
+            B.watch_once(self.base, connect=False)
+        head = subprocess.run(["git", "-C", str(self.base), "show", "HEAD:wiki/plans.md"],
+                              capture_output=True, text=True).stdout
+        self.assertNotIn("SESSION SAVE", head)
+
+    def test_a_same_size_edit_with_its_mtime_restored_is_seen(self):
+        """Codex r3 #2: ctime and inode are in the fingerprint, so restoring the mtime does not hide an edit."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("todo", left="one"))
+        B.daily_pages(self.base)
+        self.assertIn("plans/alpha.md | todo", self.register())
+        st = plan.stat()
+        plan.write_text(plan_text("done", left="one"))           # same size
+        os.utime(plan, ns=(st.st_atime_ns, st.st_mtime_ns))      # mtime put back
+        B.daily_pages(self.base)
+        self.assertNotIn("plans/alpha.md | todo", self.register())
+
+    # ---- 1.8.26: Codex round 4 on 695fb0a (red first)
+    def test_an_unreadable_state_file_does_not_abort_the_watch_cycle(self):
+        """Codex r4 #2: a state file that cannot be read or written costs the cache, never the watch cycle."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        state = self.base / B.PLANS_STAMP
+        os.chmod(state, 0)
+        try:
+            B.watch_once(self.base, connect=False)              # must not raise
+            plan.write_text(plan_text("doing", left="one; two"))
+            B.daily_pages(self.base)                            # must not raise
+        finally:
+            os.chmod(state, 0o644)
+        B.daily_pages(self.base)                                # the next healthy run regenerates (Codex r6)
+        self.assertIn("| left: 2 |", self.register())
+
+    def test_a_hand_save_is_overwritten_by_a_plan_change_and_never_committed_as_generated(self):
+        """Codex r4 #1 (documented): wiki/plans.md is a generated page, as products/server/dashboard are: a plan
+        change regenerates it, a hand save in it is lost, and no commit ever holds the hand text."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)
+        reg = self.base / "wiki" / "plans.md"
+        reg.write_text(reg.read_text() + "HAND SAVE\n")          # a hand edit of the generated page
+        plan.write_text(plan_text("doing", left="one; two"))     # a plan change
+        B.watch_once(self.base, connect=False)
+        self.assertNotIn("HAND SAVE", reg.read_text())
+        self.assertIn("| left: 2 |", reg.read_text())
+        head = subprocess.run(["git", "-C", str(self.base), "show", "HEAD:wiki/plans.md"],
+                              capture_output=True, text=True).stdout
+        self.assertNotIn("HAND SAVE", head)
+
+    # ---- 1.8.26: Codex round 5 on 0468130 (red first)
+    def test_an_unreadable_register_keeps_the_pending_mark(self):
+        """Codex r5 #1: a page that cannot be read for one cycle keeps the pending mark for a later commit."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)                                 # pending set, page written
+        state = json.loads((self.base / B.PLANS_STAMP).read_text())
+        self.assertIsNotNone(state.get("pending"))
+        reg = self.base / "wiki" / "plans.md"
+        os.chmod(reg, 0)
+        try:
+            B.plans_pending(self.base)
+        finally:
+            os.chmod(reg, 0o644)
+        self.assertEqual(json.loads((self.base / B.PLANS_STAMP).read_text()).get("pending"), state["pending"])
+
+    def test_an_unreadable_state_file_is_not_written_over(self):
+        """Codex r5 #2: a state file that cannot be read this run is not overwritten (pending would be lost)."""
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        B.daily_pages(self.base)
+        state = self.base / B.PLANS_STAMP
+        before = state.read_text()
+        os.chmod(state, 0o200)                                   # writable, not readable
+        try:
+            plan.write_text(plan_text("doing", left="one; two"))
+            B.daily_pages(self.base)
+        finally:
+            os.chmod(state, 0o644)
+        self.assertEqual(state.read_text(), before)
+
+    # ---- 1.8.26: Codex round 6 on dd5ff85 (red first)
+    def test_an_unreadable_state_cycle_does_not_regenerate_and_the_next_healthy_cycles_commit(self):
+        """Codex r6: pending register, a plan edit, one cycle with unreadable state, then two healthy cycles: HEAD
+        ends with the new register and the pending mark is cleared."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)                                 # pending register, not committed
+        plan.write_text(plan_text("doing", left="one; two; three"))
+        state = self.base / B.PLANS_STAMP
+        os.chmod(state, 0)
+        try:
+            B.watch_once(self.base, connect=False)               # unreadable state for one cycle
+        finally:
+            os.chmod(state, 0o644)
+        B.watch_once(self.base, connect=False)
+        B.watch_once(self.base, connect=False)
+        head = subprocess.run(["git", "-C", str(self.base), "show", "HEAD:wiki/plans.md"],
+                              capture_output=True, text=True).stdout
+        self.assertIn("| left: 3 |", head)
+        self.assertIsNone(json.loads(state.read_text()).get("pending"))
+
+    # ---- 1.8.26: Codex round 7 on c9ba470 (red first)
+    def test_a_read_only_state_file_does_not_lose_the_pending_register(self):
+        """Codex r7: the state file is readable but not writable. A non-committing run must not write the page
+        without its pending mark; the next two committing runs end with the new register committed."""
+        subprocess.run(["git", "init", "-q"], cwd=self.base)
+        plan = self.base / "plans" / "alpha.md"
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        plan.write_text(plan_text("doing", left="one"))
+        git(self.base, "add", "-A")
+        git(self.base, "commit", "-qm", "start")
+        B.daily_pages(self.base)                                 # pending, not committed
+        plan.write_text(plan_text("doing", left="one; two; three"))
+        state = self.base / B.PLANS_STAMP
+        os.chmod(state, 0o444)
+        try:
+            B.daily_pages(self.base)                             # non-committing run: state cannot be saved
+        finally:
+            os.chmod(state, 0o644)
+        B.watch_once(self.base, connect=False)
+        B.watch_once(self.base, connect=False)
+        head = subprocess.run(["git", "-C", str(self.base), "show", "HEAD:wiki/plans.md"],
+                              capture_output=True, text=True).stdout
+        self.assertIn("| left: 3 |", head)
+        self.assertIsNone(json.loads(state.read_text()).get("pending"))

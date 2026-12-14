@@ -258,7 +258,7 @@ if sys.version_info < (3, 14):
     del _local_pathlib
 
 VERSION = "3"
-RELEASE = "1.8.25"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.8.26"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -3118,6 +3118,10 @@ def daily_pages(base):
         dashboard_main(base)
         guide_block(base)                                 # the guide and hot.md link only what exists now
         hot_block(base)
+        try:                                              # 1.8.26: the plans register follows the plan files
+            plans_register(base)                          # (any error here must not stop the rest of the cycle)
+        except Exception as e:
+            print(f"plans register: {e}", file=sys.stderr)
         if {g for g in GENERATED_PAGES if (base / g).exists()} - had:
             build_index(base, quiet=True)                 # a page made just now is linked from the index at once
     except OSError:
@@ -9520,7 +9524,11 @@ def watch_once(base, commit=True, connect=True):
     head0 = gitz(base, "rev-parse", "-q", "--verify", "HEAD")[1].strip() if commit and (base / ".git").exists() \
         else None                                         # 1.8.25: HEAD before any snapshot; passed to the commit
     gen_before = generated_state(base)
+    PLANS_WRITTEN.clear()                                 # 1.8.26: the register text written in this run, if any
     dirty0 = git_changed(base) if commit and (base / ".git").exists() else set()   # sessions' work: not ours
+    pend = plans_pending(base)                            # 1.8.26 r2: a register an earlier run wrote, not committed yet
+    if pend and dirty0 is not None:
+        dirty0 = set(dirty0) - {PLANS_PAGE}               # it is ours (the generator's text): it may be committed now
     if connect and is_connected(base):
         try:
             lg = autoconnect(base)
@@ -9599,16 +9607,30 @@ def watch_once(base, commit=True, connect=True):
         for g in GENERATED_PAGES:
             if g not in gen_before:
                 continue                            # unreadable at the start: left out of this run
-            try:
-                b = (base / g).read_bytes()
-            except OSError:
+            if g == PLANS_PAGE:                     # 1.8.26: the register is committed as the generator wrote it
+                if "text" in PLANS_WRITTEN:
+                    b = PLANS_WRITTEN["text"].encode("utf-8")
+                elif pend:                          # written by an earlier run, its commit still missing
+                    try:                            # the bytes are checked against the pending sha at the moment
+                        cur = (base / g).read_bytes()   # they are taken for the commit: a later save is not ours
+                    except OSError:
+                        cur = None
+                    if cur is not None and sha(cur) == pend:
+                        gen_text[g] = cur.decode("utf-8", "surrogateescape")
+                    continue
+                else:
+                    continue                        # not written by the generator: a session's save, not ours
+            else:
                 try:
-                    os.lstat(base / g)
-                    continue                        # there but unreadable now (not a deletion): skip it this run
-                except FileNotFoundError:
-                    b = None                        # confirmed absent (a dangling link too): a deletion
+                    b = (base / g).read_bytes()
                 except OSError:
-                    continue                        # git cannot be told anything sure: skip it this run
+                    try:
+                        os.lstat(base / g)
+                        continue                    # there but unreadable now (not a deletion): skip it this run
+                    except FileNotFoundError:
+                        b = None                    # confirmed absent (a dangling link too): a deletion
+                    except OSError:
+                        continue                    # git cannot be told anything sure: skip it this run
             if (sha(b) if b is not None else "") != gen_before.get(g):
                 gen_text[g] = None if b is None else b.decode("utf-8", "surrogateescape")   # None: a deletion
         gen_changed = [g for g in GENERATED_PAGES if g in gen_text]
@@ -9630,6 +9652,8 @@ def watch_once(base, commit=True, connect=True):
     finally:
         if wl is not None:
             wl.close()
+    if commit and (pend or "text" in PLANS_WRITTEN):
+        plans_committed(base)                           # 1.8.26 r2: the pending mark goes once HEAD holds that text
     if touched:
         try:
             if tidy_kick(base):
@@ -15751,7 +15775,7 @@ def plan_mtime(path):
 
 def plan_info(base, path, kind):
     base, path = pathlib.Path(base), pathlib.Path(path)
-    t = read(path) or ""
+    t = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""   # 1.8.26: a bad byte is no crash
     fm = frontmatter(t) or {}
     now = plan_now(t)
     st = fm.get("status", "").strip().lower()
@@ -15801,6 +15825,134 @@ def plans_text(base):
 
 def plans_write(base):
     atomic_write(pathlib.Path(base) / PLANS_PAGE, plans_text(base))
+
+
+PLANS_WRITTEN = {}                  # 1.8.26: the register text written by this process's run (watch commits exactly it)
+PLANS_STAMP = ".brain/plans-register.json"   # 1.8.26: what the register was last built from (gitignored)
+
+
+def plans_day():
+    """The UTC day: inferred statuses age with it, so the register is rebuilt at most once a day without changes."""
+    return dt.datetime.now(dt.timezone.utc).date().isoformat()
+
+
+def plans_fingerprint(base, files):
+    """A hash of the day, the plan files and the folders that hold them: each entry is (relative path, mtime ns,
+    size). A rename, add, delete, edit or future-dated mtime changes it. Cheap: stat only, no file is read."""
+    base = pathlib.Path(base)
+    entries = []
+    dirs = {base / "plans", base / "plans" / "done"} | {p.parent for p, _ in files}
+    for p in [f for f, _ in files] + sorted(dirs, key=str):
+        try:
+            st = os.stat(p)
+            entries.append([rel(p, base), st.st_mtime_ns, st.st_size if p.is_file() else 0,
+                            st.st_ctime_ns, st.st_ino])     # ctime and inode: a restored mtime cannot hide an edit
+        except (OSError, ValueError):
+            entries.append([str(p), None, None])
+    return sha(json.dumps([plans_day(), sorted(entries, key=repr)]))
+
+
+def plans_state(base):
+    """{stamp, pending}: what the register was last built from, and the sha of a register text the generator wrote
+    that no commit has saved yet (kept in PLANS_STAMP, gitignored). {} when there is no state yet; None when the state
+    file exists but cannot be read now (then nothing is decided from it and nothing is written over it this run)."""
+    try:
+        s = json.loads(read(pathlib.Path(base) / PLANS_STAMP) or "{}")
+    except ValueError:
+        return {}                           # corrupt: rebuilt and written again
+    except Exception as e:                  # 1.8.26 r4: an unreadable state costs the cache, never the watch cycle
+        print(f"plans register: state not read ({e})", file=sys.stderr)
+        return None
+    return s if isinstance(s, dict) else {}
+
+
+def plans_state_write(base, state):
+    """True when the state was saved. A failure is one stderr line; the cycle goes on (1.8.26 r4)."""
+    try:
+        write(pathlib.Path(base) / PLANS_STAMP, json.dumps(state, sort_keys=True) + "\n")
+        return True
+    except Exception as e:
+        print(f"plans register: state not written ({e})", file=sys.stderr)
+        return False
+
+
+def plans_pending(base):
+    """Codex r2 #3: the sha of a register written by an earlier run whose commit is still missing, while wiki/plans.md
+    still holds exactly that text. The mark is dropped only when wiki/plans.md was read and differs (someone else's
+    save); on any read error it is kept for a later run."""
+    try:
+        st = plans_state(base)
+        if not st:                          # None (unreadable now) or {} (no state): no pending mark
+            return None
+        want = st.get("pending")
+        if not want:
+            return None
+        try:
+            cur = (pathlib.Path(base) / PLANS_PAGE).read_bytes()
+        except OSError as e:
+            print(f"plans register: page not read for the pending check ({e})", file=sys.stderr)
+            return None
+        if sha(cur) == want:
+            return want
+        plans_state_drop(base, st)
+        return None
+    except Exception as e:                  # 1.8.26 r4: no pending mark when it cannot be read: the cycle goes on
+        print(f"plans register: pending mark not read ({e})", file=sys.stderr)
+        return None
+
+
+def plans_state_drop(base, st):
+    plans_state_write(base, {**st, "pending": None})
+
+
+def plans_committed(base):
+    """Drops the pending mark once HEAD holds exactly the pending text."""
+    try:
+        st = plans_state(base)
+        if not st or not st.get("pending"):
+            return
+        rc, out = gitz(base, "show", f"HEAD:{PLANS_PAGE}")
+        if rc == 0 and sha(out) == st["pending"]:
+            plans_state_drop(base, st)
+    except Exception as e:                  # 1.8.26 r4: the mark stays for a later run; the cycle goes on
+        print(f"plans register: pending mark not cleared ({e})", file=sys.stderr)
+
+
+def plans_register(base):
+    """1.8.26: keep wiki/plans.md current. Parses the plans only when the fingerprint changed (a plan file, a plan
+    folder, or the UTC day); writes only when the text changes (the `updated:` date line aside), so no mtime churn and
+    no commit for nothing. Nothing is written when there are no plans and no register yet. An unreadable state file
+    is not written over (Codex r5)."""
+    base = pathlib.Path(base)
+    p = base / PLANS_PAGE
+    files = plan_files(base)
+    old = read(p)
+    if old is None and not files:
+        return
+    fp = plans_fingerprint(base, files)               # taken before the parse: a later edit shows up next time
+    st = plans_state(base)                            # None when unreadable now
+    if st is None:                                    # Codex r6: no regeneration without the state (its pending mark
+        return                                        # could not be saved); the next healthy run does it
+    known = st
+    if old is not None and known.get("stamp") == fp:
+        return
+    text = plans_text(base)
+    pending = known.get("pending")
+    if old is None or re.sub(r"^updated: .*\n", "", old, count=1, flags=re.M) \
+            != re.sub(r"^updated: .*\n", "", text, count=1, flags=re.M):
+        # Codex r7: the pending mark is saved FIRST; the page is written only when that save succeeded
+        if not plans_state_write(base, {"stamp": fp, "pending": sha(text)}):
+            return
+        try:
+            atomic_write(p, text)
+        except OSError as e:                # the page did not change: its old stamp must not stand for the new one
+            print(f"plans register: page not written ({e})", file=sys.stderr)
+            plans_state_write(base, {"stamp": None, "pending": pending})
+            return
+        PLANS_WRITTEN["text"] = text
+        return
+    if st is not None:
+        plans_state_write(base, {"stamp": fp, "pending": pending})
 
 
 def fm_set(text, key, val):
