@@ -1,0 +1,2 @@
+bump: minor
+- Vendors Skeleton Base 1.9.0 (a49f7ed): a `.npmrc` or `.pypirc` file counts as a secret file only when its content holds a credential, so a plugin file that only names a registry is no longer reported or vaulted. New opt-in `"vault_readable_by_agents": true` in `engines.json`: watch quarantines a real secret file instead of vaulting it, and doctor reports it until it is cleared. Frugal-Bridge unchanged.

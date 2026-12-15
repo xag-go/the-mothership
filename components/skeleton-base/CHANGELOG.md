@@ -2,6 +2,12 @@
 
 Changes to the skeleton structure and tools (not to anyone's content).
 
+## v1.9.0 - 2026-12-15
+- A `.npmrc` or `.pypirc` file now counts as a secret file only when its content holds a credential (a token, password or `_auth` line). A plugin file that only names a registry is no longer reported by `doctor` or moved to the vault by `watch`, so plugin updates stop looping.
+ The check also reads `.pypirc` the way Python's config parser does (`password: x`, a value on the next indented line, a commented-out password), strips a BOM and quotes around npm keys, and treats `user:password@` inside a URL as a credential.
+- New opt-in setting `"vault_readable_by_agents": true` in `engines.json`, for installs where the AI agents can read the vault folder. `watch` then moves each new secret file to `<vault>/.quarantine/<date>/` instead of vaulting it, and `doctor` reports every quarantined file as an ERROR until you move it to a real vault, rotate it and add a `.cleared` marker.
+ Quarantine refuses to write through a linked folder in the vault, never replaces an earlier quarantined file, and does not make a new copy when the same content is already quarantined. With that setting on, a vaulted folder that a tool replaced is still re-vaulted but logs a WARN, and `doctor` shows one WARN row per vaulted folder.
+
 ## v1.8.26 - 2026-12-13
 - The plans register (`wiki/plans.md`) follows the plan files. The generated-pages run (`daily_pages`) rewrites it only when its text would change: a plan's NOW Left or status, or a new or closed plan. When nothing changed it writes nothing (no mtime change, no commit); the `updated:` date line alone is not a change. Plans are parsed only when the fingerprint changed (the UTC day, and each plan file's path, mtime and size with its folder; state in `.brain/plans-register.json`, gitignored). Nothing is written when there are no plans and no register yet. Before, only `brain.py plans` by hand refreshed it, so `brain.py lint` reported the register stale after any plan edit. Watch does not wake on edits under `plans/`; its rescan (every 10 minutes) runs the pipeline, so a plan edit reaches the register within one rescan.
 - The register step cannot stop a cycle: any error is printed in one line and the rest of the daily run goes on. A plan that is not UTF-8 is read with replacement characters instead of failing.
