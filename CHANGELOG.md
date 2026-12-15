@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.4.0 (2026-12-15)
+- Vendors Skeleton Base 1.9.0 (a49f7ed): a `.npmrc` or `.pypirc` file counts as a secret file only when its content holds a credential, so a plugin file that only names a registry is no longer reported or vaulted. New opt-in `"vault_readable_by_agents": true` in `engines.json`: watch quarantines a real secret file instead of vaulting it, and doctor reports it until it is cleared. Frugal-Bridge unchanged.
+
 ## v1.3.2 (2026-12-14)
 - Vendors Skeleton Base 1.8.26 (5dfffb2): the plans register (`wiki/plans.md`) follows the plan files. The generated-pages run rewrites it only when its text would change (a plan's NOW Left or status, or a new or closed plan), never for a date line alone, and an error in that step never stops the daily run. Frugal-Bridge unchanged.
 
