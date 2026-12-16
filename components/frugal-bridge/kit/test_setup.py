@@ -195,8 +195,13 @@ def test_cli_hosts_none_is_rules_only(tmp_path, capsys):
 
 
 def _fake_home(tmp_path, monkeypatch):
+    (tmp_path / "home").mkdir()
+    return _fake_home_at(tmp_path, monkeypatch)
+
+
+def _fake_home_at(tmp_path, monkeypatch):
+    """tmp_path/home must exist already (a folder, or a link to one)."""
     home = tmp_path / "home"
-    home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     for e in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "HERMES_HOME", "FRUGAL_HOME"):
         monkeypatch.delenv(e, raising=False)
@@ -960,7 +965,8 @@ def test_skills_folder_that_is_a_link_is_never_written_through(tmp_path, monkeyp
     os.symlink(str(base_skills), str(home / ".claude" / "skills"))
     assert S.main(["setup.py", "install", "--global"]) == 0
     assert (base_skills / "frugal-handoff" / "SKILL.md").read_text() == "the base's own text\n"
-    assert sorted(os.listdir(base_skills)) == ["frugal-handoff"]                  # nothing new written into it
+    # 2.69: a NEW skill may be created through the linked folder; the existing one is never changed
+    assert set(os.listdir(base_skills)) == set(os.listdir(os.path.join(S.KIT, "skills")))
 
 
 def test_project_install_keeps_an_edited_skill_copy(tmp_path, monkeypatch, capsys):
@@ -1034,4 +1040,107 @@ def test_hermes_linked_skills_folder_is_never_written_into(tmp_path, monkeypatch
     base_skills.mkdir(parents=True)
     os.symlink(str(base_skills), str(home / ".hermes" / "skills"))
     assert S.main(["setup.py", "install", "--global"]) == 0
-    assert os.listdir(base_skills) == []
+    # 2.69: Hermes' frugal-bridge/ folder may be created in the linked folder; an existing file there is never changed
+    own = base_skills / "frugal-bridge" / "frugal-handoff" / "SKILL.md"
+    assert own.is_file()
+
+
+def test_hermes_linked_skills_folder_never_changes_an_existing_file(tmp_path, monkeypatch):
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".hermes").mkdir()
+    base_skills = tmp_path / "base" / "skills"
+    own = base_skills / "frugal-bridge" / "frugal-handoff" / "SKILL.md"
+    own.parent.mkdir(parents=True)
+    own.write_text("the base's own text\n")
+    os.symlink(str(base_skills), str(home / ".hermes" / "skills"))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert own.read_text() == "the base's own text\n"
+
+
+def test_adopted_shared_skills_folder_link_gets_the_skills(tmp_path, monkeypatch):
+    """~/.agents/skills linked to a base's adopted folder (engines/agents-skills), empty: a tool that reads only the
+    shared folder still gets every kit skill there (2.68 regression: nothing was written)."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".gemini").mkdir()
+    adopted = tmp_path / "base" / "engines" / "agents-skills"
+    adopted.mkdir(parents=True)
+    (home / ".agents").mkdir()
+    os.symlink(str(adopted), str(home / ".agents" / "skills"))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    for sk in os.listdir(os.path.join(S.KIT, "skills")):
+        assert (adopted / sk / "SKILL.md").is_file(), sk
+
+
+def _kit_with_old_skill(tmp_path, sk):
+    """A copy of the kit whose skill sk has an older text (as an earlier Frugal release wrote it)."""
+    up = os.path.dirname(S.KIT)
+    root = tmp_path / "oldrelease"
+    root.mkdir()
+    for e in os.listdir(up):
+        if e != os.path.basename(S.KIT):
+            os.symlink(os.path.join(up, e), str(root / e))
+    old = root / os.path.basename(S.KIT)
+    old.mkdir()
+    for e in os.listdir(S.KIT):
+        if e != "skills":
+            os.symlink(os.path.join(S.KIT, e), str(old / e))
+    shutil.copytree(os.path.join(S.KIT, "skills"), str(old / "skills"))
+    (old / "skills" / sk / "SKILL.md").write_text("an older release's text\n")
+    return str(old)
+
+
+def test_reinstall_updates_frugals_own_copy_in_a_linked_shared_folder(tmp_path, monkeypatch):
+    """2.69 review SHOULD-1: a skill Frugal itself wrote through a linked folder, unchanged since, takes the new text."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".gemini").mkdir()
+    adopted = tmp_path / "base" / "engines" / "agents-skills"
+    adopted.mkdir(parents=True)
+    (home / ".agents").mkdir()
+    os.symlink(str(adopted), str(home / ".agents" / "skills"))
+    sk = sorted(os.listdir(os.path.join(S.KIT, "skills")))[0]
+    real_kit = S.KIT
+    monkeypatch.setattr(S, "KIT", _kit_with_old_skill(tmp_path, sk))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (adopted / sk / "SKILL.md").read_text() == "an older release's text\n"
+    monkeypatch.setattr(S, "KIT", real_kit)
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (adopted / sk / "SKILL.md").read_text() == open(os.path.join(real_kit, "skills", sk, "SKILL.md")).read()
+
+
+def test_uninstall_keeps_a_kit_identical_file_it_did_not_write_in_a_linked_shared_folder(tmp_path, monkeypatch):
+    """2.69 review SHOULD-2: through a linked shared folder only Frugal's recorded writes go; a file another kit put
+    there with the same text stays. Frugal's own copies there are removed."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".gemini").mkdir()
+    adopted = tmp_path / "base" / "engines" / "agents-skills"
+    skills = sorted(os.listdir(os.path.join(S.KIT, "skills")))
+    theirs = adopted / skills[0] / "SKILL.md"
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text(open(os.path.join(S.KIT, "skills", skills[0], "SKILL.md")).read())
+    (home / ".agents").mkdir()
+    os.symlink(str(adopted), str(home / ".agents" / "skills"))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (adopted / skills[1] / "SKILL.md").is_file()
+    assert S.main(["setup.py", "uninstall", "--global"]) == 0
+    assert theirs.is_file()
+    assert not (adopted / skills[1] / "SKILL.md").exists()
+
+
+def test_uninstall_through_a_link_above_home_removes_old_unrecorded_copies(tmp_path, monkeypatch):
+    """2.69 review NOTE-1: a link ABOVE the tool's home (e.g. /home -> /var/home) is not "behind a link": copies with the
+    kit's text from an old install without a write record still go on uninstall."""
+    real = tmp_path / "realhome"
+    real.mkdir()
+    os.symlink(str(real), str(tmp_path / "home"))
+    home = _fake_home_at(tmp_path, monkeypatch)
+    (home / ".codex").mkdir()
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    sk = sorted(os.listdir(os.path.join(S.KIT, "skills")))[0]
+    copy = home / ".codex" / "skills" / sk / "SKILL.md"
+    assert copy.is_file()
+    reg = os.path.join(S.frugal_home(), "global.json")
+    r = json.load(open(reg))
+    r.pop("written", None)          # an old install: no record of what it wrote
+    json.dump(r, open(reg, "w"))
+    assert S.main(["setup.py", "uninstall", "--global"]) == 0
+    assert not copy.exists()

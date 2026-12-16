@@ -1,11 +1,11 @@
 {
   "components": {
     "frugal-bridge": {
-      "commit": "5ab726af942b1ff7bc90142eac6cdd2fffe4d852",
+      "commit": "0c42853ba09db8eb4dbff707ef3292af0a9188d9",
       "excluded": [],
       "files": 53,
       "manifest": "components/frugal-bridge.manifest",
-      "manifest_sha256": "be9491438ca228f536acc757006978856328bcc3e986a4b69aa664826ae707aa",
+      "manifest_sha256": "2da87976b41d4abab9b5b99c3cd89c653bcefa1ea85fe29296083bcd2df0ec67",
       "path": "components/frugal-bridge",
       "repo": "https://github.com/<owner>/frugal-bridge",
       "vendored_from": "github",

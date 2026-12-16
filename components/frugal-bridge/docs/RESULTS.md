@@ -1529,3 +1529,18 @@ The project install also wrote over a copy the user had edited.
   it is reached through a link"; the project install keeps an edited copy like the global one (`user_changed_copy`
   moved to `Setup`, reads the project's last-install record).
 - Tests: 4 new in `kit/test_setup.py` (fail on 2.67, pass now). 338 passed, 11 skipped. `RELEASE = "2.68"` (written by land).
+
+### 2.69 Release: a linked skills folder still gets NEW skills (2026-12-16)
+2.68 skipped every skill file reached through a link inside the tool's folder, also files that did not exist yet. An
+adopted shared folder (`~/.agents/skills` linked to a base's `engines/agents-skills`) then got no skills on a fresh
+install: tools that read only that folder had no Frugal skills, and Codex got its own copies (doctor WARN "Codex reads
+both"). Found by The Mothership's suite (4 tests) and Skeleton Base's Frugal-first test with 2.68 vendored.
+- `kit/setup.py`: both skill loops check `through_link()` only for a file that EXISTS: a new skill file may be created
+  in a linked folder; an existing file reached through a link is never changed (kept, logged).
+- Tests: the linked-folder tests now assert the base's own file is unchanged and new skills are added; new tests for an
+  existing Hermes file through a linked folder and for the adopted shared folder (fails on 2.68, passes now).
+- Review (Opus, GO + 3 SHOULD), fixed in this release: Frugal's own unchanged copy behind a link (bytes = its recorded
+  write) is updated on a later install, so it never goes stale; uninstall through a linked shared folder removes only
+  files Frugal recorded writing, never a same-text file another kit put there. Two tests (both fail without the fix).
+- Re-check (Opus GO, NOTE-1) also fixed: "behind a link" on uninstall counts only links at or below the tool's home
+  (as install does), so a link above it (/home -> /var/home) does not keep old unrecorded copies. One test.

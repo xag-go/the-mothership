@@ -38,7 +38,7 @@ ROOT = os.path.dirname(KIT)
 sys.path.insert(0, KIT)
 import hosts as HOSTS  # noqa: E402  (kit/hosts.py: the table of agent tools)
 VERSION = "6"          # rules-block marker (changes only when the block format changes)
-RELEASE = "2.68"       # the Frugal-Bridge release: what install --global and the base compare
+RELEASE = "2.69"       # the Frugal-Bridge release: what install --global and the base compare
 START, END = "<!-- frugal-bridge:start v{v} -->", "<!-- frugal-bridge:end -->"
 START_RE = re.compile(r"<!-- frugal-bridge:start v[^>]*-->")
 BASE_END = "<!-- base-folder:end -->"
@@ -83,7 +83,9 @@ def read(p):
 def through_link(p, root):
     """True when writing p would go through a link at or below root: p itself, or a folder between root and p, is a
     symlink. Links above root (e.g. /home -> /var/home, ~/.claude -> a config folder elsewhere) do not count.
-    A skill linked to one shared copy (e.g. a knowledge base's own skills/) must never be written through."""
+    A skill linked to one shared copy (e.g. a knowledge base's own skills/) must never be written through.
+    Callers check it only for a file that EXISTS (2.69): a new skill file may be created in a linked folder (e.g. an
+    adopted ~/.agents/skills -> <base>/engines/agents-skills), an existing one reached through a link is never changed."""
     root = os.path.abspath(root)
     return os.path.realpath(p) != os.path.join(os.path.realpath(root), os.path.relpath(os.path.abspath(p), root))
 
@@ -271,6 +273,16 @@ class Setup:
         known = rec.get(os.path.abspath(f))
         return known is not None and sha(open(f, "rb").read()) != known
 
+    def ours_unchanged(self, f):
+        """True when f is a plain file (not itself a link) whose bytes are exactly what Frugal recorded writing there:
+        Frugal's own unchanged copy, which it may update even when a folder above it is a link (2.69 review SHOULD-1)."""
+        if os.path.islink(f) or not os.path.isfile(f):
+            return False
+        rec = {**((getattr(self, "r", None) or {}).get("written") or {}), **(getattr(self, "prev_written", None) or {}),
+               **(getattr(self, "written", None) or {})}
+        known = rec.get(os.path.abspath(f))
+        return known is not None and sha(open(f, "rb").read()) == known
+
     def copy_plugins(self, home, remember=False):
         """Copy every Frugal plugin into <home>/plugins/. Returns the frugal-bridge plugin path (registry key)."""
         for name in PLUGINS:
@@ -280,11 +292,12 @@ class Setup:
             self.copy_tree(os.path.join(ROOT, "adapter", "plugin", name), dst)
         return os.path.join(home, "plugins", PLUGINS[0])
 
-    def remove_plugins(self, first_plugin, written):
+    def remove_plugins(self, first_plugin, written, home=None):
         """Remove our plugin copies (first_plugin = the recorded frugal-bridge path; the others sit beside it)."""
         kept, pdir = [], os.path.dirname(first_plugin)
         for name in PLUGINS:
-            kept += self.remove_copy(os.path.join(pdir, name), os.path.join(ROOT, "adapter", "plugin", name), written)
+            kept += self.remove_copy(os.path.join(pdir, name), os.path.join(ROOT, "adapter", "plugin", name), written,
+                                     home)
         return kept
 
     def restore_backend(self, home, prev):
@@ -313,7 +326,7 @@ class Setup:
                 if os.path.exists(os.path.join(src, os.path.relpath(os.path.join(root, f), dst))):
                     self.note_written(os.path.join(root, f))
 
-    def remove_copy(self, dst, src, written):
+    def remove_copy(self, dst, src, written, home=None):
         """Delete our files under dst (unchanged since we wrote them, or identical to the kit's copy) and folders left
         empty; keep anything the user changed or added. Returns the kept paths."""
         kept = []
@@ -327,8 +340,10 @@ class Setup:
                     continue
                 s_ = os.path.join(src, os.path.relpath(p, dst))
                 h = sha(open(p, "rb").read())
+                # reached through a link at or below the tool's home: only a recorded write is ours (2.69)
+                linked = through_link(p, home) if home else os.path.realpath(p) != os.path.abspath(p)
                 ours = (h == written.get(os.path.abspath(p))
-                        or (os.path.isfile(s_) and h == sha(open(s_, "rb").read()))
+                        or (not linked and os.path.isfile(s_) and h == sha(open(s_, "rb").read()))
                         or "__pycache__" in p.split(os.sep) or f.endswith(".pyc"))
                 if ours:
                     os.remove(p)
@@ -576,7 +591,8 @@ class Setup:
                 continue     # the owner linked this skill to one shared copy: never write through the link
             s_src = os.path.join(KIT, "skills", sk, "SKILL.md"); rel = f".claude/skills/{sk}/SKILL.md"
             body = open(s_src).read()
-            if through_link(self.p(rel), self.d):
+            if (os.path.lexists(self.p(rel)) and through_link(self.p(rel), self.d)   # 2.69: only an EXISTING file
+                    and not self.ours_unchanged(self.p(rel))):                         # not Frugal's own unchanged one
                 self.log.append(f"kept {self.p(rel)}: it is reached through a link (never written through)")
                 continue
             if read(self.p(rel)) != body:
@@ -671,7 +687,7 @@ class Setup:
         self.drop_rules_file(me)
         for sk in os.listdir(os.path.join(KIT, "skills")):
             kept += [os.path.relpath(x, self.d) for x in
-                     self.remove_copy(self.p(f".claude/skills/{sk}"), os.path.join(KIT, "skills", sk), written)]
+                     self.remove_copy(self.p(f".claude/skills/{sk}"), os.path.join(KIT, "skills", sk), written, self.d)]
         for d in (".claude/skills", ".claude"):
             if os.path.isdir(self.p(d)) and not os.listdir(self.p(d)):
                 os.rmdir(self.p(d))
@@ -681,7 +697,7 @@ class Setup:
         # hermes plugin copy (not enabled/disabled here)
         h = me.get("hermes_home")
         if h:
-            kept += self.remove_plugins(os.path.join(h, "plugins", "frugal-bridge"), written)
+            kept += self.remove_plugins(os.path.join(h, "plugins", "frugal-bridge"), written, h)
             self.log.append("plugin files removed; if you enabled it, also run its disable command")
             self.restore_backend(h, me.get("hermes_backend_prev"))
 
@@ -1438,8 +1454,10 @@ class GlobalSetup(Setup):
                 continue
             cur = open(f, "rb").read()
             kit = open(os.path.join(KIT, "skills", sk, "SKILL.md"), "rb").read()
-            if cur != kit and sha(cur) != written.get(os.path.abspath(f)):
-                self.log.append(f"kept {f}: you changed it")
+            ours = sha(cur) == written.get(os.path.abspath(f))
+            if not ours and (cur != kit or through_link(f, os.path.dirname(shared))):
+                # changed by the user, or reached through a linked folder and not a recorded write of ours (2.69)
+                self.log.append(f"kept {f}: you changed it" if cur != kit else f"kept {f}: reached through a link, not our copy")
                 continue
             self.backup(f); os.remove(f); written.pop(os.path.abspath(f), None)
             self.log.append(f"removed {f} (no installed tool reads ~/.agents/skills any more)")
@@ -1463,7 +1481,8 @@ class GlobalSetup(Setup):
                 continue     # linked to one shared copy by the owner: never write through the link
             body = open(os.path.join(KIT, "skills", sk, "SKILL.md")).read()
             f = os.path.join(dst_root, sk, "SKILL.md")
-            if through_link(f, home or os.path.dirname(os.path.abspath(dst_root))):
+            if (os.path.lexists(f) and through_link(f, home or os.path.dirname(os.path.abspath(dst_root)))
+                    and not self.ours_unchanged(f)):
                 self.log.append(f"kept {f}: it is reached through a link (never written through)")
                 continue
             if hasattr(self, "r"):
@@ -1575,7 +1594,8 @@ class GlobalSetup(Setup):
             if tool == "hermes":
                 with HOSTS.home_override(tool, info.get("home")):
                     home = HOSTS.root(tool) if not info.get("plugin") else os.path.dirname(os.path.dirname(info["plugin"]))
-                    kept += self.remove_plugins(info.get("plugin") or os.path.join(home, "plugins", "frugal-bridge"), written)
+                    kept += self.remove_plugins(info.get("plugin") or os.path.join(home, "plugins", "frugal-bridge"), written,
+                                                home)
                     self.log.append("plugin files removed; if you enabled it, also run its disable command")
                     self.restore_backend(home, (r.get("hermes_backend_prev") or {}).get(home))
         dirs = list(r.get("skills_dirs") or [])
@@ -1587,12 +1607,14 @@ class GlobalSetup(Setup):
             elif tool in ("claude-code", "codex"):
                 dirs.append(os.path.join(info.get("home") or HOSTS.root(tool), "skills"))
         for d in dict.fromkeys(dirs):
+            # the tool's home: <home>/skills, or <home>/skills/frugal-bridge for Hermes
+            h = os.path.dirname(os.path.dirname(d) if d.endswith(os.path.join("skills", "frugal-bridge")) else d)
             for sk in os.listdir(os.path.join(KIT, "skills")):
-                kept += self.remove_copy(os.path.join(d, sk), os.path.join(KIT, "skills", sk), written)
+                kept += self.remove_copy(os.path.join(d, sk), os.path.join(KIT, "skills", sk), written, h)
             if d.endswith(os.path.join("skills", "frugal-bridge")) and os.path.isdir(d) and not os.listdir(d):
                 os.rmdir(d)
         for t, info in (r.get("copied") or {}).items():
-            kept += self.remove_plugins(info["plugin"], written)
+            kept += self.remove_plugins(info["plugin"], written, info.get("home"))
             self.restore_backend(info["home"], (r.get("hermes_backend_prev") or {}).get(info["home"]))
         for f in ("frugal_hook.py", "RULES.md", "hook-state.json", "global.json"):
             if os.path.exists(os.path.join(self.d, f)):
