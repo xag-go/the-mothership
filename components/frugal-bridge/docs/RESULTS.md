@@ -1544,3 +1544,18 @@ both"). Found by The Mothership's suite (4 tests) and Skeleton Base's Frugal-fir
   files Frugal recorded writing, never a same-text file another kit put there. Two tests (both fail without the fix).
 - Re-check (Opus GO, NOTE-1) also fixed: "behind a link" on uninstall counts only links at or below the tool's home
   (as install does), so a link above it (/home -> /var/home) does not keep old unrecorded copies. One test.
+
+### 2.70 Release: links, Codex tiers and a safe uninstall (2026-12-16)
+A tool config reached through a link (a CLAUDE.md linked to another file) was seen as two files and lost Frugal's block;
+Codex tiers failed when config.toml named no model; a failed install or an uninstall could leave half state or touch
+folders Frugal never wrote. Found on a real setup (linked CLAUDE.md, custom Codex model provider) and in many review
+rounds.
+- `kit/setup.py`, `kit/hosts.py`: one file per real path (link-safe writes); Codex tiers skipped (not failed) without a
+  model; a preflight checks every file it will write (plugin files, links, tools that are gone) before changing
+  anything; atomic writes and ledger checkpoints; uninstall works only in the config folders the ledger recorded, gives
+  back the original files byte-exact, keeps edited skills / RULES.md / hooks and removes only files Frugal created;
+  FRUGAL_HOME refused when it is HOME, a parent of it, outside HOME (unless --allow-frugal-home-outside-home) or a
+  non-empty folder with no marker or ledger.
+- Tests: 447 passed, 11 skipped; the new tests fail on 2.69.
+- Review: final review GO. Known limits for the next release: a few rare cases (folders that cannot be written,
+  unusual old ledgers) and rules files copied from another setup, whose base path is still followed.

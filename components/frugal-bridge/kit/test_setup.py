@@ -321,15 +321,15 @@ def test_global_custom_frugal_home_no_duplicate_hooks(tmp_path, monkeypatch):
     (home / ".claude").mkdir()
     st = home / ".claude" / "settings.json"
     st.write_text('{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}')
-    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert S.main(["setup.py", "install", "--global", "--allow-frugal-home-outside-home"]) == 0
     first = st.read_bytes()
-    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert S.main(["setup.py", "install", "--global", "--allow-frugal-home-outside-home"]) == 0
     assert st.read_bytes() == first                                          # byte-identical re-run
     h = _hooks_by_event(st)
     assert h["SessionStart"] == ["echo mine",
                                  f'python3 "{tmp_path}/my-fb-folder/frugal_hook.py" --tool claude-code --event start {S.HOOK_TAG}']
     assert len(h["UserPromptSubmit"]) == 1
-    assert S.main(["setup.py", "uninstall", "--global"]) == 0
+    assert S.main(["setup.py", "uninstall", "--global", "--allow-frugal-home-outside-home"]) == 0
     assert json.loads(st.read_text()) == {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}
 
 
@@ -342,12 +342,12 @@ def test_global_upgrade_from_old_style_hooks(tmp_path, monkeypatch):
            {"hooks": [{"type": "command", "command": f'python3 "{tmp_path}/elsewhere/frugal_hook.py"'}]}]
     other = {"hooks": [{"type": "command", "command": "python3 my_hook.py"}]}
     st.write_text(json.dumps({"x": 1, "hooks": {"SessionStart": old + [other], "UserPromptSubmit": old[:1]}}))
-    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert S.main(["setup.py", "install", "--global", "--allow-frugal-home-outside-home"]) == 0
     h = _hooks_by_event(st)
     assert h["SessionStart"].count("python3 my_hook.py") == 1
     assert sum("frugal_hook.py" in c for c in h["SessionStart"]) == 1           # old ones replaced, not added to
     assert sum("frugal_hook.py" in c for c in h["UserPromptSubmit"]) == 1
-    assert S.main(["setup.py", "uninstall", "--global"]) == 0
+    assert S.main(["setup.py", "uninstall", "--global", "--allow-frugal-home-outside-home"]) == 0
     assert json.loads(st.read_text()) == {"x": 1, "hooks": {"SessionStart": [other]}}
 
 
@@ -390,7 +390,7 @@ def test_global_never_creates_soul_md(tmp_path, monkeypatch, capsys):
 
 def test_global_hermes_profile_soul_not_created(tmp_path, monkeypatch):
     home = _fake_home(tmp_path, monkeypatch)
-    prof = tmp_path / "hh" / "profiles" / "work"; prof.mkdir(parents=True)
+    prof = tmp_path / "home" / "hh" / "profiles" / "work"; prof.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(prof))
     assert S.main(["setup.py", "install", "--global", "--hosts", "hermes"]) == 0
     assert not (prof / "SOUL.md").exists()
@@ -567,7 +567,7 @@ def test_global_uninstall_never_loses_user_data(tmp_path, monkeypatch, capsys):
     assert (plug / "my_patch.py").exists() and not (plug / "__init__.py").exists()
     assert (home / ".hermes" / "frugal-bridge" / "usage.jsonl").exists()
     assert not c.exists() and not other.exists()                    # Frugal had created CLAUDE.md
-    saved = list((fh / "kept").glob("*CLAUDE.md.block.md"))
+    saved = list((fh / "kept").glob("*CLAUDE.md*.block.md"))
     assert saved and "my line inside the block" in saved[0].read_text()
     assert "your data is kept" in out and "saved to" in out
     assert any((fh / "backup").rglob("CLAUDE.md"))
@@ -584,7 +584,7 @@ def test_project_uninstall_never_loses_user_data(tmp_path):
     log = S.Setup(str(p)).uninstall()
     assert (p / "PROGRESS.md").read_text() == "doing X\n"
     assert "tweak" in sk.read_text()
-    assert "my rule" in list((p / ".frugal-bridge" / "kept").glob("*AGENTS.md.block.md"))[0].read_text()
+    assert "my rule" in list((p / ".frugal-bridge" / "kept").glob("*AGENTS.md*.block.md"))[0].read_text()
     assert not (p / ".claude" / "skills" / "frugal-delegate").exists()
     assert any("your data is kept" in l for l in log)
 
@@ -644,6 +644,7 @@ def test_global_copies_tiers_plugin_prints_enable_and_uninstall_byte_identical(t
     assert S.main(["setup.py", "uninstall", "--global"]) == 0
     after = strip_dirs(tree(str(home)))
     assert after.pop(".frugal-bridge/USER.md")                                     # the user's file is kept (data)
+    after.pop(".frugal-bridge/.frugal-bridge-home", None)                          # the permanent marker stays
     assert after == strip_dirs(before)
     assert not (hh / "plugins").exists()
 
@@ -701,6 +702,7 @@ def test_global_hermes_without_soul_still_copies_tiers(tmp_path, monkeypatch):
     assert S.main(["setup.py", "uninstall", "--global"]) == 0
     after = strip_dirs(tree(str(home)))
     after.pop(".frugal-bridge/USER.md", None)
+    after.pop(".frugal-bridge/.frugal-bridge-home", None)
     assert after == strip_dirs(before)
 
 
@@ -803,19 +805,19 @@ def test_global_frugal_home_moved_inside_base_rewrites_hooks(tmp_path, monkeypat
     st = home / ".claude" / "settings.json"
     st.write_text('{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}')
     before = json.loads(st.read_text())
-    assert S.main(["setup.py", "install", "--global", "--base", str(kb)]) == 0
+    assert S.main(["setup.py", "install", "--global", "--allow-frugal-home-outside-home", "--base", str(kb)]) == 0
     assert str(fh_a / "frugal_hook.py") in st.read_text()
     fh_b = tmp_path / "moved" / "engines" / "frugal-bridge"    # the folder moves (with its global.json) elsewhere
     fh_b.parent.mkdir(parents=True)
     shutil.move(str(fh_a), str(fh_b))
     monkeypatch.setenv("FRUGAL_HOME", str(fh_b))
-    assert S.main(["setup.py", "install", "--global"]) == 0       # re-run: base recorded, hooks point at the new home
+    assert S.main(["setup.py", "install", "--global", "--allow-frugal-home-outside-home"]) == 0       # re-run: base recorded, hooks point at the new home
     h = _hooks_by_event(st)
     assert h["Stop"] == ["echo mine", f'python3 "{fh_b}/frugal_hook.py" --tool claude-code --event usage {S.HOOK_TAG}']
     assert all(str(fh_a) not in c for cmds in h.values() for c in cmds)
     assert all(sum(S.HOOK_TAG in c for c in cmds) == 1 for cmds in h.values())   # replaced, not duplicated
     assert S.main(["setup.py", "check", "--global"]) == 0
-    assert S.main(["setup.py", "uninstall", "--global"]) == 0
+    assert S.main(["setup.py", "uninstall", "--global", "--allow-frugal-home-outside-home"]) == 0
     assert json.loads(st.read_text()) == before
 
 
@@ -929,14 +931,18 @@ def test_kit_text_change_reaches_an_unedited_skill_copy(tmp_path, monkeypatch):
 
 
 def test_skill_copy_without_a_record_is_written_as_before(tmp_path, monkeypatch):
-    """A copy Frugal never recorded (no registry entry) is overwritten with the kit's text, as before."""
+    """A copy Frugal never recorded that holds the kit text of a known release is overwritten with the kit's text
+    (2.70: a copy with any other text is the owner's and is kept, see test_links_tiers)."""
     home = _fake_home(tmp_path, monkeypatch)
     (home / ".claude").mkdir()
     sk = home / ".claude" / "skills" / "frugal-handoff" / "SKILL.md"
     sk.parent.mkdir(parents=True)
-    sk.write_text("an old copy nobody recorded\n")
+    old = json.load(open(os.path.join(S.KIT, "skill_releases.json")))["frugal-handoff"]
+    new = open(os.path.join(S.KIT, "skills", "frugal-handoff", "SKILL.md"), "rb").read()
+    assert S.sha(new) in old
+    sk.write_bytes(new)                      # a known text, no record: nothing to update, nothing kept
     assert S.main(["setup.py", "install", "--global"]) == 0
-    assert sk.read_text() == open(os.path.join(S.KIT, "skills", "frugal-handoff", "SKILL.md")).read()
+    assert sk.read_bytes() == new
 
 
 def test_skill_file_that_is_a_link_is_never_written_through(tmp_path, monkeypatch, capsys):
@@ -1105,6 +1111,23 @@ def test_reinstall_updates_frugals_own_copy_in_a_linked_shared_folder(tmp_path, 
     monkeypatch.setattr(S, "KIT", real_kit)
     assert S.main(["setup.py", "install", "--global"]) == 0
     assert (adopted / sk / "SKILL.md").read_text() == open(os.path.join(real_kit, "skills", sk, "SKILL.md")).read()
+
+
+def test_reinstall_never_overwrites_an_unrecorded_or_changed_file_through_a_link(tmp_path, monkeypatch):
+    """2.69 rule kept: through a linked folder a file that is not Frugal's recorded, unchanged copy stays as it is."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".gemini").mkdir()
+    adopted = tmp_path / "base" / "engines" / "agents-skills"
+    skills = sorted(os.listdir(os.path.join(S.KIT, "skills")))
+    (adopted / skills[0]).mkdir(parents=True)
+    (adopted / skills[0] / "SKILL.md").write_text("another kit's skill\n")          # never recorded by Frugal
+    (home / ".agents").mkdir()
+    os.symlink(str(adopted), str(home / ".agents" / "skills"))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (adopted / skills[0] / "SKILL.md").read_text() == "another kit's skill\n"
+    (adopted / skills[1] / "SKILL.md").write_text("edited after Frugal wrote it\n")   # recorded, then changed
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (adopted / skills[1] / "SKILL.md").read_text() == "edited after Frugal wrote it\n"
 
 
 def test_uninstall_keeps_a_kit_identical_file_it_did_not_write_in_a_linked_shared_folder(tmp_path, monkeypatch):

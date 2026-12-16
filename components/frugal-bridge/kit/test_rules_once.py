@@ -51,7 +51,7 @@ def _base(tmp_path, home):
 
 
 def _glob():
-    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert S.main(["setup.py", "install", "--global", "--allow-frugal-home-outside-home"]) == 0
 
 
 def _proj(d):

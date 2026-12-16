@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import sys
 
 KIT = os.path.dirname(os.path.abspath(__file__))
@@ -38,7 +39,7 @@ ROOT = os.path.dirname(KIT)
 sys.path.insert(0, KIT)
 import hosts as HOSTS  # noqa: E402  (kit/hosts.py: the table of agent tools)
 VERSION = "6"          # rules-block marker (changes only when the block format changes)
-RELEASE = "2.69"       # the Frugal-Bridge release: what install --global and the base compare
+RELEASE = "2.70"       # the Frugal-Bridge release: what install --global and the base compare
 START, END = "<!-- frugal-bridge:start v{v} -->", "<!-- frugal-bridge:end -->"
 START_RE = re.compile(r"<!-- frugal-bridge:start v[^>]*-->")
 BASE_END = "<!-- base-folder:end -->"
@@ -57,6 +58,7 @@ def line_note(txt, name):
     return (f"  note: {name} has {n} lines, over the ~{LINE_ADVICE} advised; it loads in every session. "
             f"Shorten only with a test (AGENTS.md section 8): quality first")
 HOOK_MARK = ".frugal-bridge/frugal_hook.py"   # old-style marker (path), still recognised for upgrades
+HOME_MARK = ".frugal-bridge-home"            # permanent: marks FRUGAL_HOME as Frugal-Bridge's own folder (never removed)
 HOOK_TAG = "# frugal-bridge-hook"                # stable marker: independent of folder names (FRUGAL_HOME, project)
 HOOK_FILE = "frugal_hook.py"
 DEFAULT_SLOTS = {"user": "USER.md", "now": "PROGRESS.md", "decisions": "DECISIONS.md", "map": "MAP.md", "sources": "sources/"}
@@ -90,10 +92,61 @@ def through_link(p, root):
     return os.path.realpath(p) != os.path.join(os.path.realpath(root), os.path.relpath(os.path.abspath(p), root))
 
 
+def write_atomic(p, text):
+    """The ledger is never half-written: temp file beside it, fsync, then replace; a failure leaves the old file."""
+    d = os.path.dirname(p) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix="." + os.path.basename(p) + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def safe_target(path, root):
+    """True when no folder or file from root (the tool's home; links at or above it are the owner's layout) down to
+    path is a link. A part that does not exist yet is fine. One rule for every delete, and for writes into trees we
+    own: a link anywhere below the tool's home is the owner's shared copy, never written or deleted through."""
+    root, path = os.path.abspath(root), os.path.abspath(path)
+    rel = os.path.relpath(path, root)
+    if rel == "." or rel.startswith(".."):
+        return True
+    p = root
+    for part in rel.split(os.sep):
+        p = os.path.join(p, part)
+        if os.path.islink(p):
+            return False
+    return True
+
+
 def write(p, text):
-    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        f.write(text)
+    """Write text to p, atomically (temp file in the real folder, fsync, os.replace onto the real target). An
+    existing file keeps its mode, a link at p stays a link, a full disk leaves the old file whole (or none)."""
+    real = os.path.realpath(p)
+    os.makedirs(os.path.dirname(real) or ".", exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix="." + os.path.basename(real) + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.isfile(real):
+            shutil.copymode(real, tmp)
+        else:
+            um = os.umask(0)
+            os.umask(um)
+            os.chmod(tmp, 0o666 & ~um)
+        os.replace(tmp, real)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+        raise
 
 
 HOOK_TOOLS = {"claude-code": ("claude", ".claude", ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")),
@@ -250,6 +303,61 @@ class Setup:
                 a -= 1
         return text[:a] + text[b:], True
 
+    def strip_frugal(self, cur, mode):
+        """`cur` without our block. A base block nested inside our block is another kit's: it is kept verbatim. The
+        blank lines our block left in front of another kit's block go."""
+        a, b = self.find_block(cur)
+        nested = re.compile(r"<!-- base-folder:start[^>]*-->.*?<!-- base-folder:end -->", re.S).search(cur, a, b)
+        if nested:
+            keep = nested.group(0)
+            if cur[b:b + 1] == "\n" and keep.endswith("\n"):
+                b += 1
+            return cur[:a] + keep + cur[b:]
+        new, _ = self.strip_block(cur, mode)
+        if not cur[:a].strip():
+            new = re.sub(r"^\n+(?=<!-- )", "", new)
+        return new
+
+    def strip_own(self, fmt, text):
+        """Text with Frugal's own tagged lines / hook entries / block taken out (a recorded 'original' can hold them
+        when an earlier ledger was lost). Text without any of them comes back unchanged."""
+        if not text:
+            return text
+        if fmt in ("toml", "lines", "yaml-list"):
+            return HOSTS.lines_remove(text) if any(l.rstrip().endswith(HOSTS.LINE_TAG) for l in text.splitlines()) else text
+        if fmt in ("json", "jsonc"):
+            if HOOK_TAG not in text and HOOK_FILE not in text:
+                return text
+            if HOSTS.has_comments(text):
+                return text
+            try:
+                data = json.loads(text)
+            except ValueError:
+                return text
+            hk = data.get("hooks") if isinstance(data, dict) else None
+            if not isinstance(hk, dict):
+                return text
+            found = False
+            for ev in list(hk):
+                lst = hk[ev]
+                if not isinstance(lst, list):
+                    continue
+                keep = [g for g in lst if not (isinstance(g, dict) and HOSTS.is_ours_hook(g))]
+                if len(keep) != len(lst):
+                    found = True
+                    if keep:
+                        hk[ev] = keep
+                    else:
+                        del hk[ev]                   # only Frugal's entries were in it
+            if not found:
+                return text                          # nothing of ours: keep the exact bytes
+            if not hk:
+                del data["hooks"]
+            return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        if fmt == "block":
+            return self.strip_frugal(text, None) if self.find_block(text) else text
+        return text
+
     def core(self, body):
         return f"{START.format(v=VERSION)}\n{body.rstrip()}\n{END}"
 
@@ -261,6 +369,9 @@ class Setup:
             w = self.written = {}
         if os.path.isfile(path):
             w[os.path.abspath(path)] = sha(open(path, "rb").read())
+            if not hasattr(self, "written_real"):
+                self.written_real = {}
+            self.written_real[os.path.abspath(path)] = os.path.realpath(path)   # where it really was (a link may move)
 
     def user_changed_copy(self, f):
         """True when f holds other bytes than the ones Frugal recorded writing there (the user edited it later).
@@ -273,7 +384,25 @@ class Setup:
         known = rec.get(os.path.abspath(f))
         return known is not None and sha(open(f, "rb").read()) != known
 
-    def ours_unchanged(self, f):
+    def skill_edited(self, f, sk):
+        """True when the skill copy f is not Frugal's text: other bytes than the sha Frugal recorded when it wrote
+        it; with no record, other bytes than the kit text of every release we know (kit/skill_releases.json)."""
+        if not os.path.isfile(f):
+            return False
+        cur = sha(open(f, "rb").read())
+        rec = {**((getattr(self, "r", None) or {}).get("written") or {}), **(getattr(self, "prev_written", None) or {}),
+               **(getattr(self, "written", None) or {})}
+        known = rec.get(os.path.abspath(f))
+        if known is not None:
+            return cur != known
+        try:
+            with open(os.path.join(KIT, "skill_releases.json")) as h:
+                rel = json.load(h).get(sk) or []
+        except (OSError, ValueError):
+            rel = []
+        return cur not in rel
+
+    def ours_unchanged(self, f, root=None):
         """True when f is a plain file (not itself a link) whose bytes are exactly what Frugal recorded writing there:
         Frugal's own unchanged copy, which it may update even when a folder above it is a link (2.69 review SHOULD-1)."""
         if os.path.islink(f) or not os.path.isfile(f):
@@ -281,7 +410,18 @@ class Setup:
         rec = {**((getattr(self, "r", None) or {}).get("written") or {}), **(getattr(self, "prev_written", None) or {}),
                **(getattr(self, "written", None) or {})}
         known = rec.get(os.path.abspath(f))
-        return known is not None and sha(open(f, "rb").read()) == known
+        if known is None or sha(open(f, "rb").read()) != known:
+            return False
+        real = {**((getattr(self, "r", None) or {}).get("written_real") or {}), **(getattr(self, "written_real", None) or {})}
+        if os.path.abspath(f) in real:
+            return real[os.path.abspath(f)] == os.path.realpath(f)      # it must still be where we wrote it
+        return not (root and through_link(f, root))                     # no record of where: through a link = not ours
+
+    @staticmethod
+    def plugin_path(home):
+        """The frugal-bridge plugin path (registry key): recorded before the copy, so a copy that fails halfway is
+        still found by uninstall."""
+        return os.path.join(home, "plugins", PLUGINS[0])
 
     def copy_plugins(self, home, remember=False):
         """Copy every Frugal plugin into <home>/plugins/. Returns the frugal-bridge plugin path (registry key)."""
@@ -289,15 +429,18 @@ class Setup:
             dst = os.path.join(home, "plugins", name)
             if remember:
                 self.remember_dirs(os.path.join(dst, "x"))
-            self.copy_tree(os.path.join(ROOT, "adapter", "plugin", name), dst)
-        return os.path.join(home, "plugins", PLUGINS[0])
+            self.copy_tree(os.path.join(ROOT, "adapter", "plugin", name), dst, home)
+        return self.plugin_path(home)
 
     def remove_plugins(self, first_plugin, written, home=None):
         """Remove our plugin copies (first_plugin = the recorded frugal-bridge path; the others sit beside it)."""
         kept, pdir = [], os.path.dirname(first_plugin)
+        if home and not safe_target(pdir, home):
+            self.log.append(f"kept {pdir}: reached through a link (never written or deleted through)")
+            return [pdir]
         for name in PLUGINS:
             kept += self.remove_copy(os.path.join(pdir, name), os.path.join(ROOT, "adapter", "plugin", name), written,
-                                     home)
+                                     home, plugin=True)
         return kept
 
     def restore_backend(self, home, prev):
@@ -319,18 +462,96 @@ class Setup:
                         f"delegation.backend still names {TIERS_BACKEND}: run  HERMES_HOME={home} {' '.join(cmd)}")
         self.log.append(f"if you enabled it, also run: hermes plugins disable {TIERS_BACKEND}")
 
-    def copy_tree(self, src, dst):
-        shutil.copytree(src, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
-        for root, _, files in os.walk(dst):
-            for f in files:
-                if os.path.exists(os.path.join(src, os.path.relpath(os.path.join(root, f), dst))):
-                    self.note_written(os.path.join(root, f))
+    def tree_plan(self, src, dst, root=None):
+        """The one decision for a plugin copy (install and preflight share it): returns (write, same, kept).
+        write = [(from, to)] files to create or replace; same = files already identical; kept = [(path, why)] left
+        alone. A link at dst, in any folder above a file below dst, or at the file itself is the owner's (never
+        written through, also when the file does not exist yet); a file that differs and is not Frugal's recorded
+        unchanged copy is the owner's too."""
+        write_, same, kept = [], [], []
+        if not os.path.isdir(src):
+            raise OSError(f"plugin source folder {src} is missing")
+        if not safe_target(dst, root or os.path.dirname(os.path.dirname(dst))):     # also plugins/ itself
+            return write_, same, [(dst, "it is reached through a link (never written or deleted through)")]
+        rec = {**((getattr(self, "r", None) or {}).get("written") or {}), **(getattr(self, "prev_written", None) or {}),
+               **(getattr(self, "written", None) or {})}
+        def _onerror(e):
+            raise e
+        for dr, dns, fns in os.walk(src, onerror=_onerror):
+            dns[:] = sorted(d for d in dns if d != "__pycache__")
+            rel = os.path.relpath(dr, src)
+            tgt = dst if rel == "." else os.path.join(dst, rel)
+            up, linked = dst, None
+            for part in ([] if rel == "." else rel.split(os.sep)):
+                up = os.path.join(up, part)
+                if os.path.islink(up):
+                    linked = up
+                    break
+            if linked:
+                kept.append((linked, "it is a link (never written through)"))
+                dns[:] = []
+                continue
+            for fn in sorted(fns):
+                s_, d_ = os.path.join(dr, fn), os.path.join(tgt, fn)
+                if os.path.islink(d_):
+                    kept.append((d_, "it is a link (never written through)"))
+                elif os.path.isfile(d_):
+                    cur = open(d_, "rb").read()
+                    if cur == open(s_, "rb").read():
+                        same.append(d_)
+                    elif rec.get(os.path.abspath(d_)) == sha(cur):
+                        write_.append((s_, d_))                   # our own unchanged copy: update
+                    else:
+                        kept.append((d_, "it is not Frugal-Bridge's unchanged copy"))
+                else:
+                    write_.append((s_, d_))                       # new (or a folder in the way: preflight says so)
+        return write_, same, kept
 
-    def remove_copy(self, dst, src, written, home=None):
+    def copy_tree(self, src, dst, root=None):
+        """Copy src over dst by tree_plan. Each file goes to a temp sibling first, then replaces the target, and is
+        recorded as it is written: a failure leaves no partial file and everything already written in the ledger."""
+        write_, same, kept = self.tree_plan(src, dst, root)
+        for p, why in kept:
+            self.log.append(f"kept {p}: {why} (not written)")
+        known = {**((getattr(self, "r", None) or {}).get("written") or {}), **(getattr(self, "prev_written", None) or {}),
+                 **(getattr(self, "written", None) or {})}
+        for d_ in same:
+            if os.path.abspath(d_) in known:             # an identical file that was there before is not ours
+                self.note_written(d_)
+        for s_, d_ in write_:
+            if hasattr(self, "r"):
+                self.remember_dirs(d_)                    # folders made here are recorded, so uninstall may remove them
+            os.makedirs(os.path.dirname(d_), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(d_), prefix="." + os.path.basename(d_) + ".frugal-")
+            os.close(fd)                                   # a new, exclusive file of ours: never an owner's file or link
+            try:
+                shutil.copy2(s_, tmp)
+                os.replace(tmp, d_)
+            except BaseException:
+                if os.path.lexists(tmp):
+                    os.remove(tmp)
+                raise
+            self.note_written(d_)
+
+    @staticmethod
+    def pyc_of_ours(p, written):
+        """A compiled file is ours only when it is exactly <module>.<tag>-<nn>[.opt-n].pyc in __pycache__ of (or
+        <module>.pyc beside) a .py file Frugal recorded writing. Any other name there is the owner's."""
+        name, d = os.path.basename(p), os.path.dirname(p)
+        if os.path.basename(d) == "__pycache__":
+            m = re.fullmatch(r"(.+?)\.[A-Za-z]+-\d+(\.opt-\d)?\.pyc", name)
+            mod, d = (m.group(1) if m else None), os.path.dirname(d)
+        else:
+            mod = name[:-4] if name.endswith(".pyc") else None
+        return bool(mod) and os.path.abspath(os.path.join(d, mod + ".py")) in written
+
+    def remove_copy(self, dst, src, written, home=None, plugin=False):
         """Delete our files under dst (unchanged since we wrote them, or identical to the kit's copy) and folders left
         empty; keep anything the user changed or added. Returns the kept paths."""
         kept = []
-        if os.path.islink(dst) or not os.path.isdir(dst):
+        rr = getattr(self, "r", None)
+        made = set(rr.get("made_dirs") or []) if isinstance(rr, dict) else None     # None: the folder install, as before
+        if os.path.islink(dst) or not os.path.isdir(dst) or (plugin and home and not safe_target(dst, home)):
             return kept      # a link to a shared copy is the owner's: never delete through it
         for root, dirs, files in os.walk(dst, topdown=False):
             for f in files:
@@ -342,14 +563,16 @@ class Setup:
                 h = sha(open(p, "rb").read())
                 # reached through a link at or below the tool's home: only a recorded write is ours (2.69)
                 linked = through_link(p, home) if home else os.path.realpath(p) != os.path.abspath(p)
-                ours = (h == written.get(os.path.abspath(p))
-                        or (not linked and os.path.isfile(s_) and h == sha(open(s_, "rb").read()))
-                        or "__pycache__" in p.split(os.sep) or f.endswith(".pyc"))
+                real_ok = (not linked) or ((getattr(self, "r", None) or {}).get("written_real") or {}).get(
+                    os.path.abspath(p)) == os.path.realpath(p)      # through a link: only where we wrote it
+                ours = ((h == written.get(os.path.abspath(p)) and real_ok)
+                        or (not linked and not plugin and os.path.isfile(s_) and h == sha(open(s_, "rb").read()))
+                        or (plugin and self.pyc_of_ours(p, written)))
                 if ours:
                     os.remove(p)
                 else:
                     kept.append(p)
-            if not os.listdir(root):
+            if not os.listdir(root) and (made is None or os.path.abspath(root) in made):      # only a folder Frugal made
                 os.rmdir(root)
         return kept
 
@@ -362,7 +585,11 @@ class Setup:
         if not block_shas or sha(blk) in block_shas:
             return None
         os.makedirs(keep_dir, exist_ok=True)
-        out = os.path.join(keep_dir, os.path.abspath(path).strip(os.sep).replace(os.sep, "_") + ".block.md")
+        base = os.path.join(keep_dir, os.path.abspath(path).strip(os.sep).replace(os.sep, "_"))
+        out, n = f"{base}.{dt.datetime.now():%Y%m%d-%H%M%S}.block.md", 0
+        while os.path.lexists(out):                  # never over an earlier save
+            n += 1
+            out = f"{base}.{dt.datetime.now():%Y%m%d-%H%M%S}-{n}.block.md"
         write(out, blk + "\n")
         return out
 
@@ -923,15 +1150,25 @@ class GlobalSetup(Setup):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(src, dst) if os.path.isfile(src) else shutil.copytree(src, dst, dirs_exist_ok=True)
 
+    def backup_unowned(self, path, r):
+        """Before overwriting a file in our own folder that is not what Frugal recorded writing: keep a copy."""
+        cur = read(path)
+        if cur is not None and (r.get("written") or {}).get(os.path.abspath(path)) != sha(cur.encode("utf-8")):
+            self.backup(path)
+            self.log.append(f"backed up {path}: it was not Frugal-Bridge's recorded copy")
+
     def reg_path(self):
         return os.path.join(self.d, "global.json")
 
     # what was there before Frugal first touched a file / folder, so uninstall leaves no empty leftovers
     def remember(self, path):
         orig = self.r.setdefault("orig", {})
-        if path not in orig:
+        rp = os.path.realpath(path)
+        # a file already recorded under another path to it (an older install recorded the link): that text is the
+        # one from before Frugal; a second record would hold Frugal's own block as the "original"
+        if path not in orig and not any(os.path.realpath(k) == rp for k in orig):
             t = read(path)
-            orig[path] = t if (t is None or len(t) < 256 * 1024) else "<big>"
+            orig[path] = self.strip_own("block", t) if (t is None or len(t) < 256 * 1024) else "<big>"
         self.remember_dirs(path)
 
     def remember_dirs(self, path):
@@ -981,14 +1218,17 @@ class GlobalSetup(Setup):
     def plan_rules(self, insts):
         """{instance: file} and {instance: (other instance, file)} for instances that already load another wired
         instance's file (instances = (key, tool, dir or None) as install() builds them)."""
-        files = {}
+        files, self.rules_orig = {}, {}
         for ik, t, home in insts:
             with HOSTS.home_override(t, home):
                 files[ik] = self.rules_target(t)
+                self.rules_orig[ik] = files[ik]                  # validated as given (a dangling link is refused)
+                if files[ik]:
+                    files[ik] = os.path.realpath(files[ik])      # two paths to one file are one target
         via = {}
         for ik, t, home in insts:
             with HOSTS.home_override(t, home):
-                reads = [HOSTS.expand(t, x) for x in HOSTS.H[t].get("reads") or []]
+                reads = [os.path.realpath(HOSTS.expand(t, x)) for x in HOSTS.H[t].get("reads") or []]
             for uk, u, _ in insts:
                 if uk != ik and uk not in via and files.get(uk) and files[uk] in reads and not HOSTS.H[u].get("policy"):
                     via[ik] = (uk, files[uk])
@@ -996,12 +1236,34 @@ class GlobalSetup(Setup):
         return files, via
 
     # ------------------------------------------------------------ owned files and config edits (ledger)
+    def is_made(self, d):
+        """True when Frugal recorded creating folder d (made_dirs): only such a folder is ever removed."""
+        return os.path.abspath(d) in set((getattr(self, "r", None) or {}).get("made_dirs") or [])
+
+    @staticmethod
+    def dangling_part(path):
+        """The first part of path that is a link leading nowhere, or None."""
+        c_ = ""
+        for part in os.path.abspath(path).split(os.sep)[1:]:
+            c_ = c_ + os.sep + part
+            if os.path.islink(c_) and not os.path.exists(c_):
+                return c_
+        return None
+
+    def own_file_ok(self, path, text):
+        """True when own_file may write path: absent, already this text, or Frugal's recorded unchanged file."""
+        cur, rec = read(path), (self.r.get("edits") or {}).get(path)
+        return cur is None or cur == text or bool(rec and rec.get("fmt") == "file" and sha(cur) == rec.get("sha"))   # bytes as recorded: Frugal's text, upgradable
+
+    def own_file_would_write(self, path, text):
+        return read(path) != text and self.own_file_ok(path, text)
+
     def own_file(self, t, path, text, mode=None):
         """Write a file Frugal owns entirely. A file there that is not ours is left alone (returns False)."""
         ed = self.r.setdefault("edits", {})
         cur = read(path)
         rec = ed.get(path)
-        if cur is not None and cur != text and not (rec and rec.get("fmt") == "file" and sha(cur) == rec.get("sha")):
+        if not self.own_file_ok(path, text):
             self.log.append(f"{t}: {path} exists and is not Frugal's: left alone")
             return False
         self.remember_dirs(path)
@@ -1026,7 +1288,7 @@ class GlobalSetup(Setup):
             return False
         # the text from before = as it is now, on the first run of this ledger (an older install's snapshot would
         # drop what others added since, e.g. a base's permissions: never restore from it)
-        orig = rec["orig"] if "orig" in rec else cur
+        orig = self.strip_own(fmt, rec["orig"] if "orig" in rec else cur)
         # the file changed since our last write (another kit or the user): the recorded text from before is out of
         # date (e.g. it still holds a base's hooks that its disconnect removed since). Uninstall must then remove
         # only our entries, never put that old text back.
@@ -1084,10 +1346,12 @@ class GlobalSetup(Setup):
         cur = read(path)
         if cur is None:
             return
-        orig = rec.get("orig")
+        orig = self.strip_own(rec["fmt"], rec.get("orig"))
         if rec["fmt"] == "file":
-            if sha(cur) == rec.get("sha"):
+            if sha(cur) == rec.get("sha") and rec.get("created") is True:
                 os.remove(path); self.log.append(f"removed {path}")
+            elif sha(cur) == rec.get("sha"):
+                self.log.append(f"kept {path} (it was there before Frugal-Bridge)")
             else:
                 self.log.append(f"kept {path} (you changed it)")
             return
@@ -1139,9 +1403,9 @@ class GlobalSetup(Setup):
                 self.log.append(f"skipped config dir for {t!r}: only {', '.join(EXTRA_TOOLS)} take a second dir")
                 continue
             d = os.path.abspath(os.path.expanduser(d))
-            if d == HOSTS.root(t):
-                continue                                   # the tool's default dir: already wired
-            if (t, d) not in out:
+            if os.path.realpath(d) == os.path.realpath(HOSTS.root(t)):
+                continue                                   # the tool's default dir (or a link to it): already wired
+            if all((t, os.path.realpath(d)) != (u, os.path.realpath(e)) for u, e in out):
                 out.append((t, d))
         return out
 
@@ -1149,13 +1413,312 @@ class GlobalSetup(Setup):
     def _tag(info, t, home):
         """Ledger entry of one wired instance: its tool, and its dir when it is not the tool's default one."""
         info["tool"] = t
-        if home:
-            info["home"] = home
+        info["home"] = os.path.abspath(home or HOSTS.root(t))      # always: uninstall never guesses from the environment
         return info
 
     # ------------------------------------------------------------ install
+    def rules_body(self, base):
+        """The rules text of the user-level block (before the tier lines), for this base or none."""
+        rules = open(os.path.join(KIT, "AGENTS.md")).read() + "\n\n" + open(os.path.join(KIT, "ROUTING.md")).read() + "\n"
+        if base:
+            sl = json.loads(read(os.path.join(base, ".kits.json"))).get("slots") or {}
+            u, n = os.path.join(base, sl.get("user", "USER.md")), os.path.join(base, sl.get("now", "PROGRESS.md"))
+            return rules + GLOBAL_NOTE_BASE.format(base=base, user=u, now=n)
+        return rules + GLOBAL_NOTE.format(user=os.path.join(self.d, "USER.md"))
+
+    def rules_current(self, f, body, tier_txt):
+        """True when f already holds exactly the block install would put there (nothing to write)."""
+        if body is None:
+            return False
+        old = read(f)
+        r = self.find_block(old)
+        if not r:
+            return False
+        m_ = START_RE.search(old)
+        if m_ and "<!-- base-folder:start" in old[m_.end():]:
+            return False
+        core = self.core(body + "\n" + tier_txt + "\n")
+        return old[:r[0]] + core + old[r[1]:] == old
+
+    @staticmethod
+    def would_edit(fmt, path, hooks, changes, lines):
+        """True when cfg_edit would write path (its new text differs). A transform error is raised (preflight reports it)."""
+        cur = read(path)
+        if fmt in ("json", "jsonc"):
+            new = HOSTS.json_apply(cur, hooks or {}, list(changes))[0]
+        elif fmt == "lines":
+            new = HOSTS.lines_apply(cur, list(lines))
+        elif fmt == "toml":
+            new = HOSTS.toml_apply(cur, [(a, b, v) for _, (a, b), v in changes])[0]
+        else:
+            new = cur
+            for key, item in lines:
+                n2 = HOSTS.yaml_list_apply(new, key, item)[0]
+                new = n2 if n2 is not None else new
+        return new is not None and new != cur and not (cur is None and new == "")
+
+    def preflight(self, insts, base_hint=None):
+        """Every check that can fail runs here, before any file is written: a file the install must read is
+        unreadable (permissions, not UTF-8) or invalid JSON, a file or folder it must write is not writable (a
+        read-only file, a read-only folder where a file must be created). A failure exits non-zero with nothing
+        changed (0 files). Covers: the ledger, USER.md, the hook, every instance's rules file, tier files, hook and
+        config files, skills, plugin folder, the tool configs read for the model, the base lookup (rules files of
+        every tool, pointer file, systemd units, .kits.json), and every file the ledger names."""
+        bad = []
+        planned_shared, need_bk = set(), False
+        def readable(path, js=False):
+            if path and os.path.isfile(path):
+                try:
+                    txt = open(path, encoding="utf-8").read()
+                    if js:
+                        json.loads(txt or "{}")
+                except (OSError, UnicodeDecodeError):
+                    bad.append(f"{path} cannot be read")
+                except ValueError:
+                    bad.append(f"{path} is not valid JSON")
+        def writable(path):
+            if not path or not isinstance(path, str):
+                return
+            c_ = self.dangling_part(path)         # a link that leads nowhere cannot be made into a folder
+            if c_:
+                bad.append(f"{c_} is a link that leads nowhere (needed for {path})")
+                return
+            p = os.path.realpath(path)
+            if os.path.isdir(p):
+                bad.append(f"{path} is a folder where a file is needed")
+                return
+            if os.path.exists(p):
+                if not os.access(p, os.W_OK):
+                    bad.append(f"{path} is read-only")
+                elif not os.access(os.path.dirname(p), os.W_OK | os.X_OK):      # replaced through a temp file beside it
+                    bad.append(f"{os.path.dirname(p)} is not writable (needed to replace {path})")
+                return
+            d = os.path.dirname(p)
+            while d and not os.path.exists(d):
+                d = os.path.dirname(d)
+            if not (os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK)):
+                bad.append(f"{d} is not writable (needed for {path})")
+        def would(path, text):
+            """own_file would write path; a file that cannot be read is a failure now, not later."""
+            try:
+                return self.own_file_would_write(path, text)
+            except (OSError, UnicodeDecodeError) as e:
+                bad.append(f"cannot read {path}: {getattr(e, 'strerror', None) or e}")
+                return False
+        for n_ in (HOOK_FILE, "RULES.md", HOME_MARK):
+            if os.path.islink(os.path.join(self.d, n_)):
+                bad.append(f"{os.path.join(self.d, n_)} is a link (never written through)")
+        reg = self.reg_path()
+        readable(reg, True)
+        writable(reg)                                    # the ledger is always written, atomically (temp file beside it)
+        if os.path.lexists(reg) and not os.access(os.path.dirname(reg), os.W_OK | os.X_OK):
+            bad.append(f"{os.path.dirname(reg)} is not writable (needed to replace the ledger {reg})")
+        files, via_ = self.plan_rules(insts)
+        for o_ in self.rules_orig.values():
+            c_ = self.dangling_part(o_) if o_ else None
+            if c_:
+                bad.append(f"{c_} is a link that leads nowhere (the rules file {o_})")
+        shared = os.path.expanduser(HOSTS.SHARED_SKILLS)
+        try:
+            base_ = find_base(HOSTS.rules_candidates(), os.path.expanduser("~"), base_hint or ())
+            body_ = self.rules_body(base_)
+        except Exception as e_:
+            bad.append(f"cannot plan the knowledge base lookup: {e_}")
+            base_, body_ = None, None
+        # only what the install really writes: USER.md when it is created, the hook script when it differs
+        if not base_ and not os.path.exists(os.path.join(self.d, "USER.md")):
+            writable(os.path.join(self.d, "USER.md"))
+        has_cc = any(t == "claude-code" for _, t, _ in insts)
+        if has_cc or any(HOSTS.H[t].get("hooks") not in (None, "hermes-plugin") for _, t, _ in insts):
+            try:
+                if read(os.path.join(self.d, HOOK_FILE)) != open(os.path.join(ROOT, "adapter", "hooks", "frugal_hook.py")).read():
+                    writable(os.path.join(self.d, HOOK_FILE))
+                    need_bk = need_bk or os.path.isfile(os.path.join(self.d, HOOK_FILE))
+            except OSError as e:
+                bad.append(f"cannot read {e.filename or os.path.join(self.d, HOOK_FILE)}: {e.strerror or e}")
+        self.will_exist = planned_shared               # later instances see the shared skills earlier ones will write
+        pend, drops = {}, []          # config files edited (as step 2 groups them), skill files written
+        seen_rules = set()
+        for ik, t, home in insts:
+            with HOSTS.home_override(t, home):
+                targets, reads, plain = [], [], []
+                h_rules_ = HOSTS.H[t].get("rules")
+                reads += self.rule_files(t)
+                root_ = HOSTS.root(t)
+                for n in ("config.toml", "settings.json", "cli-config.json", "config.yaml", "opencode.json",
+                          "opencode.jsonc", "kilo.json", "kilo.jsonc", "hooks.json"):
+                    reads.append(os.path.join(root_, n))
+                try:
+                    fs, changes, rows_, _ = HOSTS.tier_files(t, HOSTS.load_tiers(KIT))
+                    targets += [f for f in fs if would(f, fs[f])]   # up to date, or the owner's: not written
+                    tier_txt_ = HOSTS.tier_rules(t, HOSTS.load_tiers(KIT), rows_)
+                    for c in list(changes) + HOSTS.host_changes(t):
+                        if c[0] == "toml":
+                            pend.setdefault(("toml", HOSTS.expand(t, "@root/config.toml")), [None, [], []])[1].append(c)
+                        else:
+                            pend.setdefault(("json" if t == "copilot" else "jsonc", HOSTS.expand(t, "@root/settings.json")),
+                                            [None, [], []])[1].append(c)
+                except Exception as e_:
+                    bad.append(f"cannot plan {t}: {e_}")
+                    tier_txt_ = ""
+                f_ = files.get(ik)
+                if f_ and ik not in via_ and f_ not in seen_rules:
+                    seen_rules.add(f_)
+                    if HOSTS.H[t].get("policy") == "existing" and not os.path.exists(f_):
+                        pass                       # _wire_rules leaves it absent (it would replace the tool's identity)
+                    elif not self.rules_current(f_, body_, tier_txt_):
+                        targets.append(f_)
+                try:
+                    spec = HOSTS.hook_spec(t, os.path.join(self.d, HOOK_FILE), has_cc)
+                except Exception as e_:
+                    bad.append(f"cannot plan {t}: {e_}")
+                    spec = None
+                if spec and spec[0] == "file":
+                    if would(spec[1], spec[2]):
+                        targets.append(spec[1])
+                elif spec and spec[0] != "via" and len(spec) > 3:
+                    k_ = pend.setdefault((spec[0], spec[1]), [None, [], []])
+                    if spec[0] == "lines":
+                        k_[2] += list(spec[2] or [])
+                    else:
+                        k_[0] = spec[2]
+                        k_[1] += [("set",) + tuple(x) for x in spec[3]]
+                try:
+                    pj = HOSTS.plugin_js(t, ROOT, os.path.join(self.d, HOOK_FILE), self.d) if spec is None else None
+                except Exception as e_:
+                    bad.append(f"cannot plan {t}: {e_}")
+                    pj = None
+                if pj and would(pj[0], pj[1]):
+                    targets.append(pj[0])
+                if h_rules_ is None or h_rules_ == "aider-read":
+                    rp_ = os.path.join(self.d, "RULES.md")        # written whole when it differs
+                    if body_ is None or read(rp_) != self.core(body_ + "\n" + tier_txt_ + "\n") + "\n":
+                        targets.append(rp_)
+                if h_rules_ == "aider-read":
+                    pend.setdefault(("yaml-list", os.path.expanduser("~/.aider.conf.yml")), [None, [], []])[2].append(
+                        ("read", os.path.join(self.d, "RULES.md")))
+                if t == "hermes":
+                    for name in PLUGINS:           # exactly the files the plugin copy will write
+                        try:
+                            plan_ = self.tree_plan(os.path.join(ROOT, "adapter", "plugin", name),
+                                                   os.path.join(root_, "plugins", name), root_)[0]
+                        except OSError as e_:
+                            bad.append(f"cannot read the plugin source {name}: {e_}")
+                            plan_ = []
+                        for _, d_ in plan_:
+                            plain.append(d_)
+                            dd_ = os.path.dirname(d_)       # a file is replaced through a temp file beside it
+                            if os.path.lexists(d_) and not os.access(dd_, os.W_OK | os.X_OK):
+                                bad.append(f"{dd_} is not writable (needed to replace {d_})")
+                try:
+                    sd = self.skills_dir_for(t)
+                except Exception as e_:
+                    bad.append(f"cannot plan {t}: {e_}")
+                    sd = None
+                if sd:
+                    for sk in os.listdir(os.path.join(KIT, "skills")):
+                        readable(os.path.join(sd, sk, "SKILL.md"))
+                    if not (t in READS_SHARED_TOO and sd == shared):      # as copy_skills_for would
+                        plain_sk = []
+                        self.copy_skills(sd, os.path.dirname(shared) if sd == shared else HOSTS.root(t), dry=plain_sk)
+                        plain += plain_sk          # skill files are written without a backup
+                        if sd == shared:
+                            planned_shared.update(plain_sk)
+            for pth in reads:
+                readable(pth)
+            for pth in targets:
+                readable(pth)
+                writable(pth)
+                need_bk = need_bk or os.path.isfile(pth)
+            for pth in plain:                  # written, never read as text (plugin files)
+                writable(pth)
+        for (fmt_, pth), (hk_, ch_, ln_) in pend.items():      # config files: only those the edit really changes
+            readable(pth)
+            try:
+                changed_ = self.would_edit(fmt_, pth, hk_, ch_, ln_)
+            except Exception as e_:
+                bad.append(f"cannot plan the edit of {pth}: {e_}")
+                continue
+            if changed_:
+                writable(pth)
+                need_bk = need_bk or os.path.isfile(pth)
+        self.will_exist = set()                        # (only the write checks above needed it)
+        dry_ = []                                              # rules files of absent tools that lose their block
+        try:
+            self.drop_absent_rules(self.r, (self.r or {}).get("tools") or {}, insts, dry=dry_)
+        except Exception as e_:
+            bad.append(f"cannot plan the clean-up of absent tools: {e_}")
+            dry_ = []
+        need_bk = need_bk or bool(dry_)
+        if os.path.islink(os.path.join(self.d, "backup")):     # any backup (also a clean-up one) would go through it
+            bad.append(f"{os.path.join(self.d, 'backup')} is a link (backups are never written through a link)")
+        if need_bk:                                      # every changed existing file is copied there first
+            bk_ = os.path.join(self.d, "backup")
+            while bk_ and not os.path.lexists(bk_):
+                bk_ = os.path.dirname(bk_)
+            if not (os.path.isdir(bk_) and os.access(bk_, os.W_OK | os.X_OK)):
+                bad.append(f"{bk_} is not writable (needed for the backups of changed files)")
+        for pth, gone in dry_:
+            readable(pth)
+            if gone and not os.access(os.path.dirname(pth) or ".", os.W_OK | os.X_OK):
+                bad.append(f"{os.path.dirname(pth)} is not writable (needed to remove {pth})")
+            elif not gone:
+                writable(pth)
+        # read later by the knowledge-base lookup and the clean-up of tools that are gone
+        for pth in HOSTS.rules_candidates():
+            readable(pth)
+        for t in HOSTS.H:
+            try:
+                for pth in self.rule_files(t):
+                    readable(pth)
+            except Exception as e_:
+                bad.append(f"cannot plan the rules files: {e_}")
+                pass
+        home_ = os.path.expanduser("~")
+        readable(os.path.join(home_, ".config", "skeleton-base", "base"))
+        ud = os.path.join(home_, ".config", "systemd", "user")
+        for f in sorted(os.listdir(ud)) if os.path.isdir(ud) else []:
+            if f.startswith("skeleton-base") and f.endswith(".service"):
+                readable(os.path.join(ud, f))
+        r = getattr(self, "r", None) or {}
+        for info in (r.get("tools") or {}).values():
+            if isinstance(info, dict):
+                readable(info.get("file"))
+        for pth in (r.get("edits") or {}):
+            readable(pth)
+        for b in base_hint or ():
+            if b and isinstance(b, str):
+                readable(os.path.join(b, ".kits.json"), True)
+        if bad:
+            raise SystemExit("install stopped before writing anything (0 files changed): " + "; ".join(dict.fromkeys(bad))
+                             + ". Fix it by hand first.")
+
+    def save_ledger(self):
+        """The ledger as far as the install got, written atomically: a crash after this leaves something uninstall can use."""
+        r = self.r
+        r["version"] = VERSION
+        r["frugal_bridge"] = 1
+        r["written_real"] = {**(r.get("written_real") or {}), **(getattr(self, "written_real", None) or {})}
+        r["written"] = {**(r.get("written") or {}), **(getattr(self, "written", None) or {})}
+        write_atomic(self.reg_path(), json.dumps(r, indent=2) + "\n")
+
     def install(self, hosts=None, hermes_home=None):
-        os.makedirs(self.d, exist_ok=True)
+        """Install; when a step fails after files were written, the ledger still records what was written so far
+        (uninstall can undo it), then the error goes on."""
+        self.writing = False
+        try:
+            return self._install(hosts, hermes_home)
+        except BaseException:
+            r = getattr(self, "r", None)
+            if getattr(self, "writing", False) and isinstance(r, dict):
+                try:
+                    self.save_ledger()
+                except OSError as e:
+                    sys.stderr.write(f"WARNING: the install failed and the ledger could not be saved ({e}); "
+                                     f"uninstall may not find everything it wrote.\n")
+            raise
+
+    def _install(self, hosts=None, hermes_home=None):
         r = self.r = self.reg()
         tools = r.setdefault("tools", {})
         table = HOSTS.load_tiers(KIT)
@@ -1182,6 +1745,12 @@ class GlobalSetup(Setup):
         # every (instance key, tool, dir or None for the default dir) to wire: the default dir of each tool, then each
         # extra dir of a tool (same block, hooks and settings as its default dir)
         extras = self.wanted_dirs(r)
+        insts = [(t, t, None) for t in sel] + [(f"{t}@{d}", t, d) for t, d in extras]
+        self.preflight(insts, (getattr(self, "base_arg", None), os.environ.get("FRUGAL_BASE"), r.get("base")))
+        self.writing = True
+        os.makedirs(self.d, exist_ok=True)
+        if not os.path.isfile(os.path.join(self.d, HOME_MARK)):
+            write(os.path.join(self.d, HOME_MARK), "Frugal-Bridge's own folder: do not put other things in the root of it; uninstall keeps this file.\n")
         r["config_dirs"] = {}
         for t, d in extras:
             r["config_dirs"].setdefault(t, []).append(d)
@@ -1191,16 +1760,14 @@ class GlobalSetup(Setup):
                 self.log.append(f"{t}: created {d} (a second config dir from --claude-config-dir / --tool-dir / registry)")
         if not r["config_dirs"]:
             r.pop("config_dirs")
-        insts = [(t, t, None) for t in sel] + [(f"{t}@{d}", t, d) for t, d in extras]
         user = os.path.join(self.d, "USER.md")
         base_was = r.get("base")
         base = find_base(HOSTS.rules_candidates(), os.path.expanduser("~"),
                          (getattr(self, "base_arg", None), os.environ.get("FRUGAL_BASE"), r.get("base")))
-        rules = open(os.path.join(KIT, "AGENTS.md")).read() + "\n\n" + open(os.path.join(KIT, "ROUTING.md")).read() + "\n"
+        body = self.rules_body(base)
         if base:  # coexistence contract: the base owns the slots, Frugal never makes a second copy
             sl = json.loads(read(os.path.join(base, ".kits.json"))).get("slots") or {}
-            u, n = os.path.join(base, sl.get("user", "USER.md")), os.path.join(base, sl.get("now", "PROGRESS.md"))
-            body = rules + GLOBAL_NOTE_BASE.format(base=base, user=u, now=n)
+            u = os.path.join(base, sl.get("user", "USER.md"))
             r["base"] = base
             if os.path.exists(user):
                 self.log.append(f"note: {user} exists from before the knowledge base — move what it says into {u}, then delete it")
@@ -1208,7 +1775,6 @@ class GlobalSetup(Setup):
             r.pop("base", None)
             if not os.path.exists(user):
                 write(user, open(os.path.join(KIT, "templates", "USER.md")).read()); self.log.append(f"created {user}")
-            body = rules + GLOBAL_NOTE.format(user=user)
         r.pop("needs_user", None)
         files, via = self.plan_rules(insts)
         tiers_out = r["tiers"] = {}
@@ -1218,7 +1784,9 @@ class GlobalSetup(Setup):
         if need_hook or has_cc:
             new = open(os.path.join(ROOT, "adapter", "hooks", "frugal_hook.py")).read()
             if read(hook) != new:
+                self.backup_unowned(hook, r)
                 write(hook, new); os.chmod(hook, 0o755)
+            self.note_written(hook)
         # 1. helper tiers first (the rules paragraph names the values written)
         tier_txt, pending = {}, {}
         for ik, t, home in insts:
@@ -1239,6 +1807,7 @@ class GlobalSetup(Setup):
                 if note:
                     self.log.append(f"{ik} tiers: {note}")
                 tier_txt[ik] = HOSTS.tier_rules(t, table, rows)
+        self.save_ledger()                # steps 1 done (hook, USER.md, tier files): recorded before the next ones
         # 2. hooks / plugins
         native = []          # an absent tool is not listed as wired (its record is dropped, see drop_absent_rules)
         for ik, t, home in insts:
@@ -1282,6 +1851,7 @@ class GlobalSetup(Setup):
         for ik, t, home in insts:
             with HOSTS.home_override(t, home):
                 self._wire_rules(r, tools, ik, t, home, body, tier_txt, files, via, done_files)
+        self.save_ledger()                # rules blocks done
         for ik, t, home in insts:
             if ik in tools or ik in (r.get("copied") or {}):
                 with HOSTS.home_override(t, home):
@@ -1290,8 +1860,10 @@ class GlobalSetup(Setup):
         self.drop_shared_skills(r, insts)
         self.drop_absent_rules(r, tools, insts)
         r["version"] = VERSION
+        r["frugal_bridge"] = 1
+        r["written_real"] = {**(r.get("written_real") or {}), **(getattr(self, "written_real", None) or {})}
         r["written"] = {**(r.get("written") or {}), **(getattr(self, "written", None) or {})}
-        write(self.reg_path(), json.dumps(r, indent=2) + "\n")
+        write_atomic(self.reg_path(), json.dumps(r, indent=2) + "\n")
         self.resync_bases(r.get("base"), base_was)
         return self.check(), self.log
 
@@ -1313,7 +1885,10 @@ class GlobalSetup(Setup):
             return
         if h.get("rules") is None or h.get("rules") == "aider-read":
             rp = os.path.join(self.d, "RULES.md")
-            write(rp, self.core(full) + "\n")
+            if read(rp) != self.core(full) + "\n":
+                self.backup_unowned(rp, self.r)
+                write(rp, self.core(full) + "\n")
+            self.note_written(rp)
             if h.get("rules") == "aider-read":
                 self.cfg_edit(t, "yaml-list", os.path.expanduser("~/.aider.conf.yml"), lines=[("read", rp)])
             tools_[ik] = self._tag({"rules_copy": rp}, t, home)
@@ -1329,15 +1904,16 @@ class GlobalSetup(Setup):
             self.pending_block = self.core(full)
             if t == "hermes":
                 self.copy_skills_for(t, r)
-                dst = self.copy_plugins(HOSTS.root(t), remember=True)
-                r.setdefault("copied", {})[ik] = self._tag({"home": HOSTS.root(t), "plugin": dst}, t, home)
+                r.setdefault("copied", {})[ik] = self._tag({"home": HOSTS.root(t), "plugin": self.plugin_path(HOSTS.root(t))}, t, home)
+                self.copy_plugins(HOSTS.root(t), remember=True)
                 self.note_backend(r, HOSTS.root(t))
             return
-        self._modes = {f: prev.get("mode")} if prev.get("mode") and prev.get("file") == f else {}
+        same_prev = bool(prev.get("file")) and os.path.realpath(prev["file"]) == os.path.realpath(f)
+        self._modes = {f: prev.get("mode")} if prev.get("mode") and same_prev else {}
         cur = read(f) or ""
         m_ = START_RE.search(cur)
         if m_ and "<!-- base-folder:start" in cur[m_.end():]:      # a base came later, below us: move after it
-            stripped, _ = self.strip_block(cur, self._modes.get(f))
+            stripped = self.strip_frugal(cur, self._modes.get(f)) if self.find_block(cur) else cur
             self.change(f, stripped)
             self._modes = {}
             prev = {**prev, "mode": None}
@@ -1348,13 +1924,14 @@ class GlobalSetup(Setup):
         hh = self.block_sha_of(f)
         if hh and hh not in bsh:
             bsh.append(hh)
-        tools_[ik] = self._tag({"file": f, "mode": mode, "created": prev.get("created", not existed) if prev.get("file") == f
+        tools_[ik] = self._tag({"file": f, "mode": mode, "created": prev.get("created", not existed) if same_prev
                                 else not existed, "block_sha": bsh}, t, home)
-        if prev.get("file") and prev["file"] != f:
+        if prev.get("file") and not same_prev:
             self.log.append(f"{ik}: the rules moved to {f}; the old block in {prev['file']} is left (uninstall it first to move cleanly)")
         done_files[f] = ik
         if t == "hermes":
-            tools_[ik]["plugin"] = self.copy_plugins(HOSTS.root(t), remember=True)
+            tools_[ik]["plugin"] = self.plugin_path(HOSTS.root(t))
+            self.copy_plugins(HOSTS.root(t), remember=True)
             self.note_backend(r, HOSTS.root(t))
 
     def skills_dir_for(self, t):
@@ -1373,15 +1950,18 @@ class GlobalSetup(Setup):
             return shared      # the tool reads ~/.agents/skills too: a second copy in its own folder = each skill twice
         return shared if s == "shared" else HOSTS.expand(t, s)
 
-    @staticmethod
-    def shared_serves_kit():
-        """True when ~/.agents/skills already holds every kit skill (a copy or a link, e.g. a base's skills/)."""
+    def shared_serves_kit(self):
+        """True when ~/.agents/skills already holds every kit skill (a copy or a link, e.g. a base's skills/);
+        will_exist = files a preflight run knows the install will have written there (so later tools see them)."""
         shared = os.path.expanduser(HOSTS.SHARED_SKILLS)
-        return all(os.path.isfile(os.path.join(shared, sk, "SKILL.md")) for sk in os.listdir(os.path.join(KIT, "skills")))
+        planned = getattr(self, "will_exist", ())
+        return all(os.path.isfile(os.path.join(shared, sk, "SKILL.md")) or os.path.join(shared, sk, "SKILL.md") in planned
+                   for sk in os.listdir(os.path.join(KIT, "skills")))
 
     def drop_own_copies(self, r, insts):
         """A tool that reads ~/.agents/skills too and is served there loses Frugal's earlier copies in its own folder.
-        Only files Frugal recorded (unchanged since written, or the kit's own text) go, each backed up first."""
+        Only files Frugal recorded (unchanged since written, or the kit's own text) go, each backed up first. Best
+        effort: one that cannot be removed stays (logged, still in the ledger) and never fails the install."""
         shared = os.path.expanduser(HOSTS.SHARED_SKILLS)
         written = {**(r.get("written") or {}), **(getattr(self, "written", None) or {})}
         for ik, t, home in insts:
@@ -1390,27 +1970,41 @@ class GlobalSetup(Setup):
             with HOSTS.home_override(t, home):
                 if self.skills_dir_for(t) != shared:
                     continue
-                own = HOSTS.expand(t, HOSTS.H[t]["skills"])
+                own, root_ = HOSTS.expand(t, HOSTS.H[t]["skills"]), HOSTS.root(t)
             for sk in sorted(os.listdir(os.path.join(KIT, "skills"))):
                 d = os.path.join(own, sk)
                 f = os.path.join(d, "SKILL.md")
                 if os.path.islink(d) or os.path.islink(f) or not os.path.isfile(f):
                     continue
-                key = os.path.abspath(f)
-                if key not in written:
-                    self.log.append(f"kept {f}: not written by Frugal-Bridge")
+                if not safe_target(f, root_):
+                    self.log.append(f"kept {f}: reached through a link (never written or deleted through)")
                     continue
-                cur = open(f, "rb").read()
-                if sha(cur) != written[key] and cur != open(os.path.join(KIT, "skills", sk, "SKILL.md"), "rb").read():
-                    self.log.append(f"kept {f}: you changed it")
+                try:
+                    if os.path.realpath(f) == os.path.realpath(os.path.join(shared, sk, "SKILL.md")):
+                        self.log.append(f"kept {f}: the shared skills folder is this same folder")
+                        continue
+                    key = os.path.abspath(f)
+                    if key not in written:
+                        self.log.append(f"kept {f}: not written by Frugal-Bridge")
+                        continue
+                    cur = open(f, "rb").read()
+                    if sha(cur) != written[key] and cur != open(os.path.join(KIT, "skills", sk, "SKILL.md"), "rb").read():
+                        self.log.append(f"kept {f}: you changed it")
+                        continue
+                    self.backup(f); os.remove(f)
+                except OSError as e:                      # best effort: stays recorded, never fails the install
+                    self.log.append(f"kept {f}: could not remove ({e.strerror or e}); remove it by hand or rerun")
                     continue
-                self.backup(f); os.remove(f); written.pop(key, None)
+                written.pop(key, None)
                 (r.get("written") or {}).pop(key, None)
                 if getattr(self, "written", None):
                     self.written.pop(key, None)
                 self.log.append(f"removed {f} ({t} reads the same skill from {shared})")
-                if not os.listdir(d):
-                    os.rmdir(d)
+                try:
+                    if self.is_made(d) and not os.listdir(d):
+                        os.rmdir(d)
+                except OSError:
+                    pass                                    # an empty folder left behind: harmless
             sd = r.get("skills_dirs") or []
             if own in sd and not any(os.path.isfile(os.path.join(own, sk, "SKILL.md"))
                                      for sk in os.listdir(os.path.join(KIT, "skills"))):
@@ -1452,18 +2046,29 @@ class GlobalSetup(Setup):
             if os.path.islink(os.path.join(shared, sk)) or os.path.islink(f):
                 self.log.append(f"kept {f}: a link to another folder's skill, not our copy")
                 continue
-            cur = open(f, "rb").read()
-            kit = open(os.path.join(KIT, "skills", sk, "SKILL.md"), "rb").read()
-            ours = sha(cur) == written.get(os.path.abspath(f))
-            if not ours and (cur != kit or through_link(f, os.path.dirname(shared))):
-                # changed by the user, or reached through a linked folder and not a recorded write of ours (2.69)
-                self.log.append(f"kept {f}: you changed it" if cur != kit else f"kept {f}: reached through a link, not our copy")
+            try:
+                cur = open(f, "rb").read()
+                kit = open(os.path.join(KIT, "skills", sk, "SKILL.md"), "rb").read()
+                ours = sha(cur) == written.get(os.path.abspath(f))
+                if not safe_target(f, os.path.dirname(shared)):
+                    self.log.append(f"kept {f}: reached through a link (never written or deleted through)")
+                    continue
+                real_ = ((getattr(self, "r", None) or {}).get("written_real") or {}).get(os.path.abspath(f))
+                if not ours or (real_ and real_ != os.path.realpath(f)):
+                    self.log.append(f"kept {f}: not recorded as Frugal-Bridge's own copy")
+                    continue
+                self.backup(f); os.remove(f)
+            except OSError as e:                          # best effort: stays recorded, never fails the install
+                self.log.append(f"kept {f}: could not remove ({e.strerror or e}); remove it by hand or rerun")
                 continue
-            self.backup(f); os.remove(f); written.pop(os.path.abspath(f), None)
+            written.pop(os.path.abspath(f), None)
             self.log.append(f"removed {f} (no installed tool reads ~/.agents/skills any more)")
             d = os.path.dirname(f)
-            if not os.listdir(d):
-                os.rmdir(d)
+            try:
+                if self.is_made(d) and not os.listdir(d):
+                    os.rmdir(d)
+            except OSError:
+                pass
         r["written"] = written
 
     @staticmethod
@@ -1474,40 +2079,56 @@ class GlobalSetup(Setup):
             b = hermes_backend(home)
             prev[home] = b if b != TIERS_BACKEND else "default"
 
-    def copy_skills(self, dst_root, home=None):
-        """home = the tool's own folder: a link at or below it (a linked skills/ folder too) is never written through."""
+    def copy_skills(self, dst_root, home=None, dry=None):
+        """home = the tool's own folder: a link at or below it (a linked skills/ folder too) is never written through.
+        dry = a list: nothing is written, the files that would be written are appended to it (preflight)."""
         for sk in sorted(os.listdir(os.path.join(KIT, "skills"))):
             if os.path.islink(os.path.join(dst_root, sk)):
                 continue     # linked to one shared copy by the owner: never write through the link
             body = open(os.path.join(KIT, "skills", sk, "SKILL.md")).read()
-            f = os.path.join(dst_root, sk, "SKILL.md")
-            if (os.path.lexists(f) and through_link(f, home or os.path.dirname(os.path.abspath(dst_root)))
-                    and not self.ours_unchanged(f)):
-                self.log.append(f"kept {f}: it is reached through a link (never written through)")
+            f, wrote = os.path.join(dst_root, sk, "SKILL.md"), False
+            root_ = home or os.path.dirname(os.path.abspath(dst_root))
+            if os.path.lexists(f) and through_link(f, root_) and not self.ours_unchanged(f, root_):
+                if dry is None:
+                    self.log.append(f"kept {f}: it is reached through a link (never written through)")
                 continue
-            if hasattr(self, "r"):
+            if hasattr(self, "r") and dry is None:
                 self.remember_dirs(f)
             if read(f) != body:
-                if self.user_changed_copy(f):
-                    self.log.append(f"kept {f}: you changed it (the kit's new text was not written; "
+                if self.user_changed_copy(f) or (hasattr(self, "r") and self.skill_edited(f, sk)):
+                    if dry is None:
+                        self.log.append(f"kept {f}: you changed it (the kit's new text was not written; "
                                     "delete the file to take the kit's)")
                     continue     # the old record stays: the file is still the user's
+                if dry is not None:
+                    dry.append(f)
+                    continue
                 write(f, body)
-            self.note_written(f)
+                wrote = True
+            if dry is None and (wrote or not (os.path.lexists(f) and through_link(f, root_)) or self.ours_unchanged(f, root_)):
+                self.note_written(f)           # a file nothing was written to, behind a link, is not recorded as ours
 
     def drop_or_restore(self, f, new, empty_now):
         orig = self.r.get("orig", {})
-        o = orig.get(f)
+        if f not in orig:            # a record made under another path to the same file (a link)
+            orig = {**{os.path.realpath(k): v for k, v in orig.items()}, **orig}
+            f_o = os.path.realpath(f)
+        else:
+            f_o = f
+        o = orig.get(f_o)
+        if isinstance(o, str) and o != "<big>" and self.find_block(o):
+            o = self.strip_frugal(o, None)     # an original that already holds Frugal's block (an older update)
+            orig = {**orig, f_o: o}
         if (not empty_now and isinstance(o, str) and f.endswith(".md") and KIT_BLOCK_RE.search(o)
                 and not KIT_BLOCK_RE.search(new)):
             # another kit's block (e.g. a base) was there when we came and is gone now: its separators were joined
             # to ours, so leave the user's text tidy — no extra blank lines at the start or end.
             new = new.strip("\n") + "\n"
-        how = self.leftover(f in orig, orig.get(f), empty_now)
+        how = self.leftover(f_o in orig, orig.get(f_o), empty_now)
         if how == "remove":
             self.backup(f); os.remove(f); self.log.append(f"removed {f} (empty after removing Frugal-Bridge)")
         elif how == "restore":
-            self.change(f, orig[f])
+            self.change(f, orig[f_o])
         else:
             self.change(f, new)
 
@@ -1517,29 +2138,41 @@ class GlobalSetup(Setup):
         names = [h.get("rules"), h.get("override")] + list(h.get("base_files") or [])
         return list(dict.fromkeys(HOSTS.expand(t, x) for x in names if x and x != "aider-read"))
 
-    def drop_absent_rules(self, r, tools, insts):
+    @staticmethod
+    def owner_unknown_model(path, tool, insts):
+        """True when the config dir that owns `path` (the deepest dir of that tool holding it: a second dir may sit
+        inside the default one) is an instance whose model is unknown. insts = (tool, dir, model unknown)."""
+        p = os.path.realpath(path)
+        own = [(d, u) for t, d, u in insts if t == tool and p.startswith(d.rstrip(os.sep) + os.sep)]
+        return bool(own) and max(own, key=lambda x: len(x[0]))[1]
+
+    def drop_absent_rules(self, r, tools, insts, dry=None):
         """A tool that is not installed (installed(t) False) gets no Frugal block. Its block is removed from its rules
         files, unless an installed host (any installed tool, any of its homes) reads the same file. Only the Frugal
         block goes (another kit's block stays); a file left empty is deleted, every changed file is backed up first."""
         keep = set()
         for t in HOSTS.H:
             if HOSTS.installed(t):
-                keep.update(self.rule_files(t))
+                keep.update(os.path.realpath(x) for x in self.rule_files(t))
         for ik, t, home in insts:
             with HOSTS.home_override(t, home):
-                keep.update(self.rule_files(t))
+                keep.update(os.path.realpath(x) for x in self.rule_files(t))
         for t in HOSTS.H:
             if HOSTS.installed(t):
                 continue
             info = tools.get(t) or {}
-            cands = list(dict.fromkeys(self.rule_files(t) + ([info["file"]] if info.get("file") else [])))
+            cands = list(dict.fromkeys(os.path.realpath(x) for x in
+                                       self.rule_files(t) + ([info["file"]] if info.get("file") else [])))
             for f in cands:
                 if f in keep or not os.path.isfile(f):
                     continue
                 cur = read(f) or ""
                 if not self.find_block(cur):
                     continue
-                new = self.strip_frugal(cur, info.get("mode") if info.get("file") == f else None)
+                new = self.strip_frugal(cur, info.get("mode") if info.get("file") and os.path.realpath(info["file"]) == f else None)
+                if dry is not None:
+                    dry.append((f, not new.strip()))      # (file, will be deleted)
+                    continue
                 if new.strip():
                     self.change(f, new)
                     self.log.append(f"removed the Frugal-Bridge block from {f} ({t} is not installed; the rest of the "
@@ -1547,34 +2180,52 @@ class GlobalSetup(Setup):
                 else:
                     self.backup(f); os.remove(f)
                     self.log.append(f"removed {f} (empty after removing the Frugal-Bridge block; {t} is not installed)")
-            if t in tools:      # the record goes: nothing lists or re-wires a tool that is not installed
+            if t in tools and dry is None:      # the record goes: nothing lists or re-wires a tool that is not installed
                 tools.pop(t)
                 self.log.append(f"dropped the record of {t} (not installed)")
 
-    def strip_frugal(self, cur, mode):
-        """`cur` without our block. A base block nested inside our block is another kit's: it is kept verbatim. The
-        blank lines our block left in front of another kit's block go."""
-        a, b = self.find_block(cur)
-        nested = re.compile(r"<!-- base-folder:start[^>]*-->.*?<!-- base-folder:end -->", re.S).search(cur, a, b)
-        if nested:
-            keep = nested.group(0)
-            if cur[b:b + 1] == "\n" and keep.endswith("\n"):
-                b += 1
-            return cur[:a] + keep + cur[b:]
-        new, _ = self.strip_block(cur, mode)
-        if not cur[:a].strip():
-            new = re.sub(r"^\n+(?=<!-- )", "", new)
-        return new
-
     # ------------------------------------------------------------ uninstall
     def uninstall(self):
+        have_ledger = os.path.isfile(self.reg_path())
+        if not have_ledger and (os.path.abspath(self.d) != os.path.abspath(os.path.expanduser("~/.frugal-bridge"))
+                                or os.path.realpath(self.d) == os.path.realpath(os.path.expanduser("~"))):
+            raise SystemExit(f"uninstall refused: {self.d} has no global.json (no Frugal-Bridge ledger), so nothing "
+                             f"there is known to be ours. Nothing changed.")
         r = self.r = self.reg()
         written, kept = r.get("written") or {}, []
         edits = r.get("edits") or {}
+        roots_ = {}
+        def rroot(tool, info):
+            """The tool's config folder as the ledger recorded it (never the current environment's); decided once,
+            before uninstall removes the marker files it looks at."""
+            k_ = (tool, info.get("home"), info.get("file"), info.get("plugin"))
+            if k_ not in roots_:
+                roots_[k_] = _rroot(tool, info)
+            return roots_[k_]
+        def _rroot(tool, info):
+            if info.get("home"):
+                return info["home"]
+            if tool == "hermes" and info.get("plugin"):
+                return os.path.dirname(os.path.dirname(info["plugin"]))
+            d = os.path.dirname(info["file"]) if info.get("file") else None
+            if d and tool in HOSTS.H:          # an old ledger: dirname(file) only when it looks like the tool's own folder
+                env_, default_ = HOSTS.H[tool]["root"]
+                own = {"claude-code": "settings.json", "codex": "config.toml", "hermes": "config.yaml"}.get(tool)
+                names = [os.path.basename(x) for x in (HOSTS.H[tool].get("rules"), HOSTS.H[tool].get("override")) if x]
+                if (os.path.abspath(d) == os.path.abspath(os.path.expanduser(default_))
+                        or os.path.abspath(d) in [os.path.abspath(x) for x in (r.get("config_dirs") or {}).get(tool, [])]
+                        or (own and os.path.isfile(os.path.join(d, own)) and os.path.basename(info["file"]) in names)):
+                    return d
+            if d or info.get("file"):
+                self.log.append(f"no recorded folder for {tool}: skipped")
+            return None
+        for t_, i_ in list((r.get("tools") or {}).items()) + list((r.get("copied") or {}).items()):
+            rroot(i_.get("tool", t_), i_)
         for path in reversed(list(edits)):
             self.undo_edit(path, edits[path])
-        legacy_claude = os.path.join(HOSTS.root("claude-code"), "settings.json")
-        if "claude-code" in (r.get("tools") or {}) and legacy_claude not in edits:   # installs before the ledger
+        cc_root = rroot("claude-code", (r.get("tools") or {}).get("claude-code") or {})
+        legacy_claude = os.path.join(cc_root or os.sep + "nowhere", "settings.json")
+        if cc_root and legacy_claude not in edits:   # installs before the ledger: only the recorded folder
             st = read(legacy_claude)
             if st:
                 data = json.loads(st)
@@ -1588,39 +2239,68 @@ class GlobalSetup(Setup):
                     saved = self.keep_edited_block(f, txt, info.get("block_sha"), os.path.join(self.d, "kept"))
                     if saved:
                         self.log.append(f"you had edited the Frugal-Bridge block in {f}: saved to {saved}")
-                    new, had = self.strip_block(txt, info.get("mode"))
+                    had = bool(self.find_block(txt))
+                    new = self.strip_frugal(txt, info.get("mode")) if had else txt
                     if had:
                         self.drop_or_restore(f, new, not new.strip())
             if tool == "hermes":
+                home = rroot(tool, info)
                 with HOSTS.home_override(tool, info.get("home")):
-                    home = HOSTS.root(tool) if not info.get("plugin") else os.path.dirname(os.path.dirname(info["plugin"]))
-                    kept += self.remove_plugins(info.get("plugin") or os.path.join(home, "plugins", "frugal-bridge"), written,
-                                                home)
-                    self.log.append("plugin files removed; if you enabled it, also run its disable command")
-                    self.restore_backend(home, (r.get("hermes_backend_prev") or {}).get(home))
+                    if home:
+                        kept += self.remove_plugins(info.get("plugin") or os.path.join(home, "plugins", "frugal-bridge"),
+                                                    written, home)
+                    if home:
+                        self.log.append("plugin files removed; if you enabled it, also run its disable command")
+                        self.restore_backend(home, (r.get("hermes_backend_prev") or {}).get(home))
         dirs = list(r.get("skills_dirs") or [])
         for t, info in list((r.get("tools") or {}).items()) + list((r.get("copied") or {}).items()):   # older versions' copies
             tool = info.get("tool", t)
+            h = rroot(tool, info)
+            if not h:
+                continue                                   # no recorded folder: never guess from the environment
             if tool == "hermes":
-                h = info.get("home") or HOSTS.root(tool)
                 dirs.append(os.path.join(h, "skills", "frugal-bridge"))
             elif tool in ("claude-code", "codex"):
-                dirs.append(os.path.join(info.get("home") or HOSTS.root(tool), "skills"))
+                dirs.append(os.path.join(h, "skills"))
         for d in dict.fromkeys(dirs):
             # the tool's home: <home>/skills, or <home>/skills/frugal-bridge for Hermes
             h = os.path.dirname(os.path.dirname(d) if d.endswith(os.path.join("skills", "frugal-bridge")) else d)
             for sk in os.listdir(os.path.join(KIT, "skills")):
                 kept += self.remove_copy(os.path.join(d, sk), os.path.join(KIT, "skills", sk), written, h)
-            if d.endswith(os.path.join("skills", "frugal-bridge")) and os.path.isdir(d) and not os.listdir(d):
+            if d.endswith(os.path.join("skills", "frugal-bridge")) and os.path.isdir(d) and self.is_made(d) \
+                    and not os.listdir(d):
                 os.rmdir(d)
         for t, info in (r.get("copied") or {}).items():
             kept += self.remove_plugins(info["plugin"], written, info.get("home"))
             self.restore_backend(info["home"], (r.get("hermes_backend_prev") or {}).get(info["home"]))
-        for f in ("frugal_hook.py", "RULES.md", "hook-state.json", "global.json"):
-            if os.path.exists(os.path.join(self.d, f)):
-                os.remove(os.path.join(self.d, f))
-        if os.path.isdir(os.path.join(self.d, "once")):
-            shutil.rmtree(os.path.join(self.d, "once"), ignore_errors=True)
+        hook_kit = read(os.path.join(ROOT, "adapter", "hooks", "frugal_hook.py"))
+        for f in ("frugal_hook.py", "RULES.md", "global.json"):
+            p_ = os.path.join(self.d, f)
+            if not os.path.isfile(p_):
+                continue
+            cur_ = read(p_)
+            if f == "frugal_hook.py":
+                ours = cur_ == hook_kit or sha(cur_) == written.get(os.path.abspath(p_))
+            elif f == "RULES.md":     # our block and nothing else, or exactly what was recorded
+                ours = sha(cur_) == written.get(os.path.abspath(p_)) or (
+                    os.path.abspath(p_) not in written and self.find_block(cur_) and not self.strip_block(cur_)[0].strip())
+            else:
+                ours = True
+            if ours:
+                os.remove(p_)
+            else:
+                self.log.append(f"kept {p_}: it is not what Frugal-Bridge wrote (you changed it)")
+        od = os.path.join(self.d, "once")
+        if os.path.isdir(od) and not os.path.islink(od):
+            for n in os.listdir(od):                      # the hook's guard files: 32 hex characters
+                pn = os.path.join(od, n)
+                if re.fullmatch(r"[0-9a-f]{32}", n) and os.path.isfile(pn) and not os.path.islink(pn) \
+                        and os.path.getsize(pn) == 0:          # the hook creates them empty
+                    os.remove(pn)
+                else:
+                    self.log.append(f"kept {pn}: not a file Frugal-Bridge made")
+            if self.is_made(od) and not os.listdir(od):
+                os.rmdir(od)
         self.resync_bases(r.get("base"))      # the base's own install is the only copy again: whole text, own hooks
         for d in sorted(r.get("made_dirs", []), key=len, reverse=True):   # folders we made, only if now empty
             if os.path.isdir(d) and not os.listdir(d):
@@ -1696,8 +2376,19 @@ class GlobalSetup(Setup):
         for t, ti in (r.get("tiers") or {}).items():
             if ti.get("rows"):
                 out.append(f"{t} tiers: " + ", ".join(f"{n}={m}" + (f"/{e}" if e else "") for n, m, e, _ in ti["rows"]))
+        skipped = []      # (tool, its config dir, True when its model is unknown: no tier files on purpose)
+        for ik, ti in (r.get("tiers") or {}).items():
+            t_, _, d_ = ik.partition("@")
+            unknown = str(ti.get("note") or "").startswith("model unknown") and not ti.get("rows")
+            skipped.append((t_, os.path.realpath(d_ if d_ else HOSTS.root(t_)), unknown))
+            if unknown:
+                out.append(f"{ik} tiers: {ti['note']}")
         for path, rec in (r.get("edits") or {}).items():
             if rec.get("fmt") == "file" and not os.path.exists(path):
+                if os.path.basename(path).startswith("frugal-") \
+                        and os.path.basename(os.path.dirname(path)) in ("agents", "droids") \
+                        and self.owner_unknown_model(path, rec.get("tool"), skipped):
+                    continue          # tier files skipped on purpose (model unknown): not a fault
                 out.append(f"  missing: {path} (re-run install --global)"); ok = False
         base = r.get("base")
         if base:
@@ -1810,7 +2501,56 @@ def global_dir_args(argv):
     return out
 
 
+def frugal_home_problem(fh, hm):
+    """None when fh may be Frugal's own folder; else why not. Refused: HOME or a parent of it, and an existing
+    non-empty folder that has no Frugal ledger and no hook file identical to the kit's."""
+    if fh == hm or hm.startswith(fh.rstrip(os.sep) + os.sep):
+        return f"FRUGAL_HOME {fh} is your home folder or a parent of it; it must be a folder of its own."
+    if os.path.islink(os.path.join(fh, HOME_MARK)):
+        return f"{os.path.join(fh, HOME_MARK)} is a link; it must be a plain file."
+    if not os.path.isdir(fh) or not os.listdir(fh) or os.path.isfile(os.path.join(fh, HOME_MARK)):
+        return None            # new or empty, or marked as Frugal-Bridge's own folder (whatever else it holds)
+    try:
+        led = json.load(open(os.path.join(fh, "global.json")))
+    except (OSError, ValueError):
+        led = None
+    mark = led.get("frugal_bridge") if isinstance(led, dict) else None
+    if isinstance(led, dict) and ((type(mark) is int and mark == 1) or legacy_ledger(led)):
+        return None            # a ledger of ours; the next install adds the marker
+    return (f"{fh} already holds files but no Frugal-Bridge marker or ledger (global.json): it does not look "
+            f"like Frugal-Bridge's own folder.")
+
+
+def legacy_ledger(led):
+    """An older global.json that carries evidence only Frugal writes: an edits record (each with a "fmt"), written
+    sha256 hashes, a Hermes plugin copy under "copied", or tool entries with a rules block record."""
+    def vals(k):
+        v = led.get(k)
+        return list(v.values()) if isinstance(v, dict) else []
+    return (any(isinstance(v, dict) and "fmt" in v for v in vals("edits"))
+            or any(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in vals("written"))
+            or any(isinstance(v, dict) and isinstance(v.get("plugin"), str) and any(
+                a == "plugins" and b in ("frugal-bridge", "frugal-tiers")
+                for a, b in zip(v["plugin"].split(os.sep), v["plugin"].split(os.sep)[1:])) for v in vals("copied"))
+            or any(isinstance(v, dict) and ("block_sha" in v or "rules_copy" in v or "same_as" in v or "via" in v)
+                   for v in vals("tools")))
+
+
 def main_global(argv):
+    fh = os.path.realpath(frugal_home())
+    hm = os.path.realpath(os.path.expanduser("~"))
+    if argv[1] in ("install", "uninstall") and "--allow-frugal-home-outside-home" not in argv \
+            and fh != hm and not fh.startswith(hm.rstrip(os.sep) + os.sep):
+        print(f"{'FRUGAL_HOME=' if os.environ.get('FRUGAL_HOME') else frugal_home() + ' -> '}{fh} is outside your home folder ({hm}). It names the ledger, and the ledger names the "
+              f"folders to change (or to remove from), so a FRUGAL_HOME left over from another session would change "
+              f"the wrong machine setup. Nothing changed. Unset FRUGAL_HOME, or add --allow-frugal-home-outside-home "
+              f"if you mean it.")
+        return 2
+    if argv[1] in ("install", "uninstall"):
+        why = frugal_home_problem(fh, hm)
+        if why:
+            print(f"{why} Nothing changed.")
+            return 2
     g = GlobalSetup()
     extra = global_dir_args(argv)
     if extra is None:

@@ -539,7 +539,7 @@ def test_upgrade_from_older_install_keeps_keys_added_since(home, monkeypatch):
     d["permissions"] = {"additionalDirectories": ["/kb"]}                   # added by a base after that install
     st.write_text(json.dumps(d, indent=2) + "\n")
     (home / ".frugal-bridge").mkdir(exist_ok=True)
-    (home / ".frugal-bridge" / "global.json").write_text(json.dumps({"tools": {"claude-code": {
+    (home / ".frugal-bridge" / "global.json").write_text(json.dumps({"version": "2.60", "tools": {"claude-code": {
         "file": str(home / ".claude" / "CLAUDE.md"), "mode": "append", "created": False, "block_sha": []}},
         "orig": {str(st): old_snapshot}}))
     assert install("claude-code") == 0
@@ -655,15 +655,16 @@ def test_user_edited_shared_copy_kept(home, monkeypatch):
     assert f.read_text() == "my edit\n"
 
 
-def test_old_shared_copy_identical_to_kit_removed_empty_folder_left(home, monkeypatch):
-    """An older Frugal wrote the skills to ~/.agents/skills; codex now uses its own folder and nothing else reads it."""
+def test_old_unrecorded_shared_copy_identical_to_kit_is_kept(home, monkeypatch):
+    """2.70 (replaces the removal): a copy in ~/.agents/skills that no ledger records as Frugal's is never deleted,
+    even when it holds the kit's text; codex uses its own folder."""
     sk = home / ".agents" / "skills" / "frugal-delegate"
     sk.mkdir(parents=True)
     sk.joinpath("SKILL.md").write_text(open(os.path.join(KIT_SKILLS, "frugal-delegate", "SKILL.md")).read())
     FH.build(home, ["codex"], monkeypatch, S, HOSTS)
     assert install("codex") == 0
-    assert not sk.exists()
-    assert (home / ".agents" / "skills").is_dir()          # left for Skeleton Base to remove
+    assert sk.joinpath("SKILL.md").exists()
+    assert (home / ".agents" / "skills").is_dir()
     assert (home / ".codex" / "skills" / "frugal-delegate" / "SKILL.md").exists()
 
 

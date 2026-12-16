@@ -1,0 +1,2 @@
+bump: patch
+- Vendors Frugal-Bridge 2.70 (f68255c): a tool config reached through a link is seen as one file, so its block is no longer dropped; Codex tiers are skipped, not failed, when the Codex config names no model; install checks every file it will write before changing anything (atomic writes); uninstall works only in the config folders it recorded, gives back the original files, keeps files you edited and removes only what it created; a FRUGAL_HOME that is your home folder, a parent of it or an unmarked non-empty folder is refused.

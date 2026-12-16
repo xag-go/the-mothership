@@ -529,7 +529,10 @@ def tier_files(t, table):
     if kind in (None, "hermes-backend") or kind.startswith("rules-"):
         return {}, [], [], None
     if not fam or fam == "any":
-        return {}, [], [], f"no tier mapping: configured model '{main or 'unknown'}' is not in ROUTING.md families"
+        if not main:
+            return {}, [], [], (f"model unknown (custom provider): tier files skipped; set `model =` (or the tool's "
+                                f"model setting) to get them")
+        return {}, [], [], f"no tier mapping: configured model '{main}' is not in ROUTING.md families"
     if t in ("opencode", "kilo") and not prov:
         return {}, [], [], "no tier mapping: set a provider/model in the tool's config first"
     plan = tier_plan(table, fam)
