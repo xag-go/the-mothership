@@ -1,2 +1,0 @@
-bump: patch
-- Uninstall gives the home folder back again with Frugal-Bridge 2.70: once the backup copies are moved away, Frugal-Bridge's `~/.frugal-bridge/.frugal-bridge-home` marker is removed with its folder, only when this install made that folder, the marker is a plain file with Frugal-Bridge's own text and nothing else is left there (`--keep-backups` keeps it). Vendors Skeleton Base main (05eba66): its tests keep FRUGAL_HOME inside the test HOME.

@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.5.1 (2026-12-16)
+- Uninstall gives the home folder back again with Frugal-Bridge 2.70: once the backup copies are moved away, Frugal-Bridge's `~/.frugal-bridge/.frugal-bridge-home` marker is removed with its folder, only when this install made that folder, the marker is a plain file with Frugal-Bridge's own text and nothing else is left there (`--keep-backups` keeps it). Vendors Skeleton Base main (05eba66): its tests keep FRUGAL_HOME inside the test HOME.
+- Vendors Frugal-Bridge 2.70 (f68255c): a tool config reached through a link is seen as one file, so its block is no longer dropped; Codex tiers are skipped, not failed, when the Codex config names no model; install checks every file it will write before changing anything (atomic writes); uninstall works only in the config folders it recorded, gives back the original files, keeps files you edited and removes only what it created; a FRUGAL_HOME that is your home folder, a parent of it or an unmarked non-empty folder is refused.
+
 ## v1.5.0 (2026-12-16)
 - Vendors Skeleton Base 1.9.2 (fa7267b): a Hermes `auth.json` that holds only credential-pool metadata (no token) is no longer treated as a secret file (doctor lists it as kept in place); `init` and updates replace the kit files in one step, so a reader or a crash never sees a half-written file; with `"vault_readable_by_agents": true` a vaulted folder that a tool replaced is quarantined like a file. Vendors Frugal-Bridge 2.69 (0c42853): an existing skill copy reached through a link (a linked SKILL.md, or a linked skills folder inside the tool's own folder) is never written through, while a linked skills folder still gets new skills and Frugal's own unchanged copies there stay updated; install keeps a skill copy you changed; uninstall keeps a linked SKILL.md and, behind a link, removes only files Frugal wrote.
 
