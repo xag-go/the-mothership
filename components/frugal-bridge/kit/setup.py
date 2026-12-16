@@ -38,7 +38,7 @@ ROOT = os.path.dirname(KIT)
 sys.path.insert(0, KIT)
 import hosts as HOSTS  # noqa: E402  (kit/hosts.py: the table of agent tools)
 VERSION = "6"          # rules-block marker (changes only when the block format changes)
-RELEASE = "2.66"       # the Frugal-Bridge release: what install --global and the base compare
+RELEASE = "2.68"       # the Frugal-Bridge release: what install --global and the base compare
 START, END = "<!-- frugal-bridge:start v{v} -->", "<!-- frugal-bridge:end -->"
 START_RE = re.compile(r"<!-- frugal-bridge:start v[^>]*-->")
 BASE_END = "<!-- base-folder:end -->"
@@ -78,6 +78,14 @@ def sha(b):
 
 def read(p):
     return open(p, encoding="utf-8").read() if os.path.exists(p) else None
+
+
+def through_link(p, root):
+    """True when writing p would go through a link at or below root: p itself, or a folder between root and p, is a
+    symlink. Links above root (e.g. /home -> /var/home, ~/.claude -> a config folder elsewhere) do not count.
+    A skill linked to one shared copy (e.g. a knowledge base's own skills/) must never be written through."""
+    root = os.path.abspath(root)
+    return os.path.realpath(p) != os.path.join(os.path.realpath(root), os.path.relpath(os.path.abspath(p), root))
 
 
 def write(p, text):
@@ -252,6 +260,17 @@ class Setup:
         if os.path.isfile(path):
             w[os.path.abspath(path)] = sha(open(path, "rb").read())
 
+    def user_changed_copy(self, f):
+        """True when f holds other bytes than the ones Frugal recorded writing there (the user edited it later).
+        Records: the global registry (self.r), a project's last install (self.prev_written) and this run.
+        No record for f (never written by Frugal, or an old install without one): False, so it is written as before."""
+        if not os.path.isfile(f):
+            return False
+        rec = {**((getattr(self, "r", None) or {}).get("written") or {}), **(getattr(self, "prev_written", None) or {}),
+               **(getattr(self, "written", None) or {})}
+        known = rec.get(os.path.abspath(f))
+        return known is not None and sha(open(f, "rb").read()) != known
+
     def copy_plugins(self, home, remember=False):
         """Copy every Frugal plugin into <home>/plugins/. Returns the frugal-bridge plugin path (registry key)."""
         for name in PLUGINS:
@@ -303,6 +322,9 @@ class Setup:
         for root, dirs, files in os.walk(dst, topdown=False):
             for f in files:
                 p = os.path.join(root, f)
+                if os.path.islink(p):
+                    kept.append(p)       # a file linked to a shared copy is the owner's: never remove the link
+                    continue
                 s_ = os.path.join(src, os.path.relpath(p, dst))
                 h = sha(open(p, "rb").read())
                 ours = (h == written.get(os.path.abspath(p))
@@ -473,6 +495,7 @@ class Setup:
         k = self.kits()
         kits = k.setdefault("kits", {})
         prev = kits.get("frugal-bridge", {})
+        self.prev_written = prev.get("written") or {}
         created = set(prev.get("created", []))
         hashes = dict(prev.get("template_hashes", {}))
         base = "base-folder" in kits
@@ -553,7 +576,14 @@ class Setup:
                 continue     # the owner linked this skill to one shared copy: never write through the link
             s_src = os.path.join(KIT, "skills", sk, "SKILL.md"); rel = f".claude/skills/{sk}/SKILL.md"
             body = open(s_src).read()
+            if through_link(self.p(rel), self.d):
+                self.log.append(f"kept {self.p(rel)}: it is reached through a link (never written through)")
+                continue
             if read(self.p(rel)) != body:
+                if self.user_changed_copy(self.p(rel)):
+                    self.log.append(f"kept {self.p(rel)}: you changed it (the kit's new text was not written; "
+                                    "delete the file to take the kit's)")
+                    continue
                 write(self.p(rel), body)
             self.note_written(self.p(rel))
         self.claude_hooks(created)
@@ -1380,7 +1410,8 @@ class GlobalSetup(Setup):
         sd = r.setdefault("skills_dirs", [])
         if d not in sd:
             sd.append(d)
-        self.copy_skills(d)
+        shared = os.path.expanduser(HOSTS.SHARED_SKILLS)
+        self.copy_skills(d, os.path.dirname(shared) if d == shared else HOSTS.root(t))
 
     def drop_shared_skills(self, r, insts):
         """Frugal's copies in the shared ~/.agents/skills go when no installed tool reads that folder. Only our files
@@ -1425,15 +1456,23 @@ class GlobalSetup(Setup):
             b = hermes_backend(home)
             prev[home] = b if b != TIERS_BACKEND else "default"
 
-    def copy_skills(self, dst_root):
+    def copy_skills(self, dst_root, home=None):
+        """home = the tool's own folder: a link at or below it (a linked skills/ folder too) is never written through."""
         for sk in sorted(os.listdir(os.path.join(KIT, "skills"))):
             if os.path.islink(os.path.join(dst_root, sk)):
                 continue     # linked to one shared copy by the owner: never write through the link
             body = open(os.path.join(KIT, "skills", sk, "SKILL.md")).read()
             f = os.path.join(dst_root, sk, "SKILL.md")
+            if through_link(f, home or os.path.dirname(os.path.abspath(dst_root))):
+                self.log.append(f"kept {f}: it is reached through a link (never written through)")
+                continue
             if hasattr(self, "r"):
                 self.remember_dirs(f)
             if read(f) != body:
+                if self.user_changed_copy(f):
+                    self.log.append(f"kept {f}: you changed it (the kit's new text was not written; "
+                                    "delete the file to take the kit's)")
+                    continue     # the old record stays: the file is still the user's
                 write(f, body)
             self.note_written(f)
 

@@ -1512,3 +1512,20 @@ A base's products page read Frugal-Bridge's release only from The Mothership's i
   reads `schema_extension` from `agent/subagents/routes.py` (Hermes moved it), the old place as fallback.
   327 passed, 11 skipped. `RELEASE = "2.66"`.
 
+
+### 2.67 Release: an install keeps a skill copy you changed (2026-12-15)
+An install or update wrote the kit's SKILL.md over every copy that differed, also a copy the user had edited after
+Frugal-Bridge wrote it (a base kept its own edited frugal-new-session in a Hermes skills folder; each update put the
+kit text back and dropped the user's rule).
+- `kit/setup.py`: `copy_skills` skips a copy whose bytes differ from the sha Frugal recorded writing there and logs
+  "kept ...: you changed it"; an unchanged old kit copy is still upgraded; a copy with no record is written as before.
+- Tests: 3 new in `kit/test_setup.py`. 331 passed, 11 skipped. `RELEASE = "2.67"` (written by land).
+
+### 2.68 Release: never write a skill copy through a link (2026-12-15)
+copy_skills skipped a skill folder that was a link, but not a SKILL.md that was itself a link, nor a skills folder
+linked as a whole (e.g. to a knowledge base's own skills/): the kit text was written through the link into the source.
+The project install also wrote over a copy the user had edited.
+- `kit/setup.py`: `through_link()` (realpath moves = a link on the way): both skill loops skip it and log "kept ...:
+  it is reached through a link"; the project install keeps an edited copy like the global one (`user_changed_copy`
+  moved to `Setup`, reads the project's last-install record).
+- Tests: 4 new in `kit/test_setup.py` (fail on 2.67, pass now). 338 passed, 11 skipped. `RELEASE = "2.68"` (written by land).

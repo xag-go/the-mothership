@@ -1,26 +1,26 @@
 {
   "components": {
     "frugal-bridge": {
-      "commit": "745e0c5721f1bdf67d7caedf85fcc1fd6d5e6efe",
+      "commit": "5ab726af942b1ff7bc90142eac6cdd2fffe4d852",
       "excluded": [],
-      "files": 51,
+      "files": 53,
       "manifest": "components/frugal-bridge.manifest",
-      "manifest_sha256": "7fdc57ee7ff5b376975c0036632265863e5157c393435d06edb6bda9159bcde4",
+      "manifest_sha256": "be9491438ca228f536acc757006978856328bcc3e986a4b69aa664826ae707aa",
       "path": "components/frugal-bridge",
       "repo": "https://github.com/<owner>/frugal-bridge",
       "vendored_from": "github",
       "version": "6"
     },
     "skeleton-base": {
-      "commit": "a49f7ed713c77ec87a10cae464a4739c88ec7923",
+      "commit": "fa7267bb5060522583cceef1d95505ae49a44ff7",
       "excluded": [],
       "files": 62,
       "manifest": "components/skeleton-base.manifest",
-      "manifest_sha256": "06fbb4df5d5644688975fb659630bb9ce1375cce5cb8906ee59a7402d65bfbe9",
+      "manifest_sha256": "6e1635208a50a409eb5a191ba2873ac9f50a000f66473bc38a6fe032689f1694",
       "path": "components/skeleton-base",
       "repo": "https://github.com/<owner>/skeleton-base",
       "vendored_from": "github",
-      "version": "1.9.0"
+      "version": "1.9.2"
     }
   },
   "lock_version": 1

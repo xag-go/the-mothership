@@ -893,3 +893,145 @@ def test_resync_refreshes_the_recorded_release(tmp_path):
     (b / ".kits.json").write_text(json.dumps(k, indent=2) + "\n")
     S.Setup(str(b)).resync()
     assert json.loads((b / ".kits.json").read_text())["kits"]["frugal-bridge"]["release"] == S.RELEASE
+
+
+def test_user_edited_skill_copy_is_kept_on_reinstall(tmp_path, monkeypatch, capsys):
+    """copy_skills never writes the kit's text over a skill copy the user changed after Frugal wrote it."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".claude").mkdir()
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    sk = home / ".claude" / "skills" / "frugal-handoff" / "SKILL.md"
+    sk.write_text(sk.read_text() + "\nmy own rule\n")
+    capsys.readouterr()
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert "my own rule" in sk.read_text()
+    assert f"kept {sk}: you changed it" in capsys.readouterr().out
+
+
+def test_kit_text_change_reaches_an_unedited_skill_copy(tmp_path, monkeypatch):
+    """The copy Frugal wrote and the user did not touch is upgraded to the kit's new text."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".claude").mkdir()
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    ign = shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc")
+    kit = tmp_path / "src" / "kit"
+    shutil.copytree(S.KIT, kit, ignore=ign)                                   # the kit and its adapter, as a copy
+    shutil.copytree(os.path.join(os.path.dirname(S.KIT), "adapter"), tmp_path / "src" / "adapter", ignore=ign)
+    (kit / "skills" / "frugal-handoff" / "SKILL.md").write_text("new kit text\n")
+    monkeypatch.setattr(S, "KIT", str(kit))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (home / ".claude" / "skills" / "frugal-handoff" / "SKILL.md").read_text() == "new kit text\n"
+
+
+def test_skill_copy_without_a_record_is_written_as_before(tmp_path, monkeypatch):
+    """A copy Frugal never recorded (no registry entry) is overwritten with the kit's text, as before."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".claude").mkdir()
+    sk = home / ".claude" / "skills" / "frugal-handoff" / "SKILL.md"
+    sk.parent.mkdir(parents=True)
+    sk.write_text("an old copy nobody recorded\n")
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert sk.read_text() == open(os.path.join(S.KIT, "skills", "frugal-handoff", "SKILL.md")).read()
+
+
+def test_skill_file_that_is_a_link_is_never_written_through(tmp_path, monkeypatch, capsys):
+    """A SKILL.md that is itself a link (to a knowledge base's own skill) is never written through."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".claude").mkdir()
+    src = tmp_path / "base" / "skills" / "frugal-handoff"
+    src.mkdir(parents=True)
+    (src / "SKILL.md").write_text("the base's own text\n")
+    own = home / ".claude" / "skills" / "frugal-handoff"
+    own.mkdir(parents=True)
+    os.symlink(str(src / "SKILL.md"), str(own / "SKILL.md"))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (src / "SKILL.md").read_text() == "the base's own text\n"
+    assert os.path.islink(own / "SKILL.md")
+    assert "reached through a link (never written through)" in capsys.readouterr().out
+
+
+def test_skills_folder_that_is_a_link_is_never_written_through(tmp_path, monkeypatch):
+    """The whole skills folder linked to a base's skills/: no kit text lands in the base's source files."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".claude").mkdir()
+    base_skills = tmp_path / "base" / "skills"
+    (base_skills / "frugal-handoff").mkdir(parents=True)
+    (base_skills / "frugal-handoff" / "SKILL.md").write_text("the base's own text\n")
+    os.symlink(str(base_skills), str(home / ".claude" / "skills"))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (base_skills / "frugal-handoff" / "SKILL.md").read_text() == "the base's own text\n"
+    assert sorted(os.listdir(base_skills)) == ["frugal-handoff"]                  # nothing new written into it
+
+
+def test_project_install_keeps_an_edited_skill_copy(tmp_path, monkeypatch, capsys):
+    """Project install (.claude/skills of a project): a copy the user changed after Frugal wrote it is kept."""
+    _fake_home(tmp_path, monkeypatch)
+    proj = tmp_path / "p"
+    assert S.main(["setup.py", "install", str(proj), "--hosts", "claude-code"]) == 0
+    sk = proj / ".claude" / "skills" / "frugal-handoff" / "SKILL.md"
+    assert sk.is_file()
+    sk.write_text(sk.read_text() + "\nmy own rule\n")
+    capsys.readouterr()
+    assert S.main(["setup.py", "install", str(proj), "--hosts", "claude-code"]) == 0
+    assert "my own rule" in sk.read_text()
+    assert "you changed it" in capsys.readouterr().out
+
+
+def test_project_install_never_writes_through_a_linked_skill_file(tmp_path, monkeypatch):
+    _fake_home(tmp_path, monkeypatch)
+    proj = tmp_path / "p"
+    src = tmp_path / "base" / "skills" / "frugal-handoff"
+    src.mkdir(parents=True)
+    (src / "SKILL.md").write_text("the base's own text\n")
+    own = proj / ".claude" / "skills" / "frugal-handoff"
+    own.mkdir(parents=True)
+    os.symlink(str(src / "SKILL.md"), str(own / "SKILL.md"))
+    assert S.main(["setup.py", "install", str(proj), "--hosts", "claude-code"]) == 0
+    assert (src / "SKILL.md").read_text() == "the base's own text\n"
+
+
+def test_project_reached_through_a_linked_parent_still_gets_its_skills(tmp_path, monkeypatch):
+    """A link ABOVE the project (e.g. /home -> /var/home) is not 'through a link': all skills are written."""
+    _fake_home(tmp_path, monkeypatch)
+    real = tmp_path / "real"
+    (real / "p").mkdir(parents=True)
+    os.symlink(str(real), str(tmp_path / "alias"))
+    proj = tmp_path / "alias" / "p"
+    assert S.main(["setup.py", "install", str(proj), "--hosts", "claude-code"]) == 0
+    want = sorted(os.listdir(os.path.join(S.KIT, "skills")))
+    assert sorted(os.listdir(real / "p" / ".claude" / "skills")) == want
+
+
+def test_global_install_when_the_tool_home_is_a_link_still_writes_skills(tmp_path, monkeypatch):
+    """~/.claude itself a link to a config folder elsewhere (as on a base that adopts its tools): skills are written."""
+    home = _fake_home(tmp_path, monkeypatch)
+    cfg = tmp_path / "engines" / "claude"
+    cfg.mkdir(parents=True)
+    os.symlink(str(cfg), str(home / ".claude"))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert (cfg / "skills" / "frugal-handoff" / "SKILL.md").is_file()
+
+
+def test_uninstall_keeps_a_skill_file_that_is_a_link(tmp_path, monkeypatch):
+    """A SKILL.md linked by the owner to a shared copy is never removed by uninstall, even when it holds the kit's text."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".claude").mkdir()
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    sk = home / ".claude" / "skills" / "frugal-handoff" / "SKILL.md"
+    shared = tmp_path / "shared-SKILL.md"
+    shared.write_text(sk.read_text())
+    sk.unlink()
+    os.symlink(str(shared), str(sk))
+    assert S.main(["setup.py", "uninstall", "--global"]) == 0
+    assert os.path.islink(sk) and shared.is_file()
+
+
+def test_hermes_linked_skills_folder_is_never_written_into(tmp_path, monkeypatch):
+    """Hermes reads <home>/skills/frugal-bridge: when <home>/skills is a link to a base's skills/, nothing lands there."""
+    home = _fake_home(tmp_path, monkeypatch)
+    (home / ".hermes").mkdir()
+    base_skills = tmp_path / "base" / "skills"
+    base_skills.mkdir(parents=True)
+    os.symlink(str(base_skills), str(home / ".hermes" / "skills"))
+    assert S.main(["setup.py", "install", "--global"]) == 0
+    assert os.listdir(base_skills) == []

@@ -222,6 +222,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import urllib.parse
@@ -259,7 +260,7 @@ if sys.version_info < (3, 14):
     del _local_pathlib
 
 VERSION = "3"
-RELEASE = "1.9.0"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
+RELEASE = "1.9.2"        # product release (CHANGELOG); recorded in .kits.json so installers never downgrade
 SRC = pathlib.Path(__file__).resolve().parent.parent          # the skeleton this script came with
 START = f"<!-- base-folder:start v{VERSION} -->"
 END = "<!-- base-folder:end -->"
@@ -328,6 +329,26 @@ def sha(data):
 def read(p):
     p = pathlib.Path(p)
     return p.read_text(encoding="utf-8") if p.is_file() else None
+
+
+def atomic_copy(src, dst):
+    """Copy SRC over DST so a reader (or a crash) never sees a half file: the bytes go to a temp file in DST's
+    folder, then one os.replace puts it in place. The temp file is removed on any error; DST stays as it was."""
+    src, dst = pathlib.Path(src), pathlib.Path(dst)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "wb") as fo, open(src, "rb") as fi:
+            shutil.copyfileobj(fi, fo)
+            fo.flush()
+            shutil.copystat(src, tmp)
+            os.fsync(fo.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def write(p, text):
@@ -864,7 +885,7 @@ class Installer:
                 cur = pristine(rel, cur.decode("utf-8", "replace")).encode()
             if rel in created and cur is not None \
                     and sha(cur) == created[rel] and cur != src.read_bytes():
-                shutil.copy2(src, dst); created[rel] = sha(dst.read_bytes())   # upgrade a file you never changed
+                atomic_copy(src, dst); created[rel] = sha(dst.read_bytes())   # upgrade a file you never changed
                 self.log.append(f"updated {rel}")
                 continue
             if rel == "tools/brain.py" and cur is not None and cur != src.read_bytes() \
@@ -875,7 +896,7 @@ class Installer:
                 bak = self.p(f".brain/backups/brain.py.{old_rel}.{int(time.time())}")
                 bak.parent.mkdir(parents=True, exist_ok=True)
                 bak.write_bytes(cur)
-                shutil.copy2(src, dst); created[rel] = sha(dst.read_bytes())
+                atomic_copy(src, dst); created[rel] = sha(dst.read_bytes())
                 self.log.append(f"updated {rel} (an older release {old_rel} was there; old copy: {os.path.relpath(bak, self.p(''))})")
                 continue
             if dst.exists():
@@ -885,7 +906,7 @@ class Installer:
             if rel in prev.get("created", {}) and rel not in REQUIRED:
                 continue   # you deleted it after an earlier install: respect that
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            atomic_copy(src, dst)
             created[rel] = sha(dst.read_bytes())
             self.log.append(f"created {rel}")
 
@@ -11572,11 +11593,182 @@ def credential_config_has_auth(path):
     return False
 
 
+HERMES_AUTH_MAX = 64 * 1024                       # a Hermes auth.json is small; bigger = not ours to judge: secret
+HERMES_AUTH_TOP = frozenset({"version", "providers", "active_provider", "updated_at", "credential_pool"})
+HERMES_AUTH_ENTRY = frozenset((
+    "id label auth_type priority source last_status last_status_at last_error_code last_error_reason "
+    "last_error_message last_error_reset_at status_cleared_at base_url inference_base_url portal_base_url "
+    "expires_at expires_at_ms last_refresh agent_key_expires_at request_count model_cooldowns "
+    "model_cooldown_kinds token_type scope client_id obtained_at expires_in agent_key_id agent_key_expires_in "
+    "agent_key_reused agent_key_obtained_at tls secret_source secret_fingerprint auth_method account_tier "
+    "user_id org_id failure_reason cooldown_kind transient_strikes transient_at").split())
+HERMES_AUTH_URL = frozenset(("base_url", "inference_base_url", "portal_base_url"))
+HERMES_AUTH_MAPS = frozenset(("model_cooldowns", "model_cooldown_kinds"))
+HERMES_AUTH_NAME = re.compile(r"[A-Za-z0-9_.:-]+")
+HERMES_AUTH_SOURCE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+HERMES_AUTH_FPRINT = re.compile(r"sha256:[0-9a-f]{16}")      # hermes agent/credential_persistence.py
+HERMES_AUTH_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?")
+# a key pasted as text: any run of 20+ key characters (AWS-style keys hold / + =, Google ya29. tokens a dot)
+_HERMES_RAW_KEY = re.compile(r"[A-Za-z0-9_\-/+=.]{20,}")
+# a token mark at the start of a word: JWT, Google access token, OpenAI/Anthropic key, Google API key
+_HERMES_TOKEN_MARK = re.compile(r"(?<![A-Za-z0-9])(eyJ|ya29\.|sk-|AIza)", re.I)
+HERMES_AUTH_INT_MAX = 10 ** 15
+HERMES_AUTH_MODEL = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,79}")   # model_cooldowns keys: model names
+
+
+def _hermes_text_ok(v, limit):
+    """A str of at most LIMIT characters that holds no secret text and no raw key-like run."""
+    return isinstance(v, str) and len(v) <= limit and not looks_secret(v) and not _HERMES_RAW_KEY.search(v) \
+        and not _HERMES_TOKEN_MARK.search(v)
+
+
+def _hermes_num_ok(v):
+    """null, bool, an int within +-10**15, or a finite float."""
+    if v is None or isinstance(v, bool):
+        return True
+    if isinstance(v, int):
+        return -HERMES_AUTH_INT_MAX <= v <= HERMES_AUTH_INT_MAX
+    return isinstance(v, float) and math.isfinite(v)
+
+
+def _hermes_leaf_ok(v):
+    """A plain leaf: null, bool, int, finite float, or a short str with no secret text."""
+    if not isinstance(v, str):
+        return _hermes_num_ok(v)
+    return _hermes_text_ok(v, 300)
+
+
+def _hermes_url_ok(v):
+    if not isinstance(v, str) or len(v) > 200 or any(c in v for c in "?#;%@ \t\r\n"):
+        return False
+    u = urllib.parse.urlsplit(v)
+    if not _hermes_text_ok(u.path, 200):                       # no key hidden in the path (run limit, marks)
+        return False
+    return u.scheme in ("http", "https") and bool(u.netloc) and "@" not in u.netloc and not u.query \
+        and not u.fragment and u.username is None and u.password is None
+
+
+def _hermes_map_ok(m):
+    if not isinstance(m, dict) or len(m) > 200:
+        return False
+    for k, v in m.items():                                 # keys are model names: lowercase, no token marks
+        if not (isinstance(k, str) and HERMES_AUTH_MODEL.fullmatch(k) and not looks_secret(k)
+                and not _HERMES_TOKEN_MARK.search(k)):
+            return False
+        if not (_hermes_num_ok(v) if not isinstance(v, str) else _hermes_text_ok(v, 64)):
+            return False
+    return True
+
+
+def _hermes_entry_ok(e):
+    if not isinstance(e, dict) or not set(e) <= HERMES_AUTH_ENTRY:
+        return False
+    fp = e.get("secret_fingerprint")
+    if not (isinstance(fp, str) and HERMES_AUTH_FPRINT.fullmatch(fp)):
+        return False
+    for k, v in e.items():
+        if k == "secret_fingerprint":
+            continue
+        if k == "source":
+            ok = _hermes_text_ok(v, 64) and HERMES_AUTH_SOURCE.fullmatch(v)
+        elif k in HERMES_AUTH_URL:
+            ok = _hermes_url_ok(v)
+        elif k in HERMES_AUTH_MAPS:
+            ok = _hermes_map_ok(v)
+        elif k == "tls":
+            ok = v is None or isinstance(v, bool)
+        else:
+            ok = _hermes_leaf_ok(v)
+        if not ok:
+            return False
+    return True
+
+
+def _hermes_auth_ok(data):
+    if not isinstance(data, dict) or not set(data) <= HERMES_AUTH_TOP or "credential_pool" not in data:
+        return False
+    if "version" in data and (type(data["version"]) is not int):
+        return False
+    if "providers" in data and data["providers"] != {}:           # providers hold real login state
+        return False
+    if "active_provider" in data:
+        a = data["active_provider"]
+        if a is not None and not (_hermes_text_ok(a, 64) and HERMES_AUTH_NAME.fullmatch(a)):
+            return False
+    if "updated_at" in data:
+        t = data["updated_at"]
+        if not (_hermes_text_ok(t, 40) and HERMES_AUTH_TIME.fullmatch(t)):
+            return False
+    pool = data["credential_pool"]
+    if not isinstance(pool, dict) or not pool:
+        return False
+    for pid, entries in pool.items():
+        if not (_hermes_text_ok(pid, 64) and HERMES_AUTH_NAME.fullmatch(pid)):
+            return False
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 50:
+            return False
+        if not all(_hermes_entry_ok(e) for e in entries):
+            return False
+    return True
+
+
+def _hermes_no_dupes(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _hermes_no_constants(name):
+    raise ValueError("not JSON: " + name)
+
+
+def hermes_auth_metadata_only(path):
+    """True when the Hermes auth.json at PATH holds credential-pool METADATA only (ids, labels, a fingerprint, no
+    token). ALLOW-LIST: every key and every leaf must match; anything else = False = still a secret. Fails closed:
+    not a regular file (a symlink too), over 64 KiB, not UTF-8, bad JSON, a duplicate key, any exception."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:                           # judge the file we opened, never a swapped path
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > HERMES_AUTH_MAX:
+                return False
+            raw = fh.read(HERMES_AUTH_MAX + 1)
+        if len(raw) > HERMES_AUTH_MAX:
+            return False
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_hermes_no_dupes, parse_constant=_hermes_no_constants)
+        return _hermes_auth_ok(data)
+    except Exception:
+        return False
+
+
+def hermes_auth_path(path):
+    """The rule is for Hermes only: PATH must sit in a hermes engine folder (engines/hermes/..., a .hermes home)."""
+    parts = pathlib.PurePath(os.fspath(path)).parts
+    return any(x in ("hermes", ".hermes") for x in parts[:-1])
+
+
+def hermes_auth_spared(base):
+    """Relative paths (engines/...) of the auth.json files the metadata rule keeps in place (for doctor)."""
+    base, out = pathlib.Path(base).resolve(), []
+    for dp, dns, fns in os.walk(base / "engines"):            # followlinks off: no symlinked folders
+        rel_parts = pathlib.Path(dp).relative_to(base / "engines").parts
+        if any(x in VAULT_SECRET_DIRS for x in rel_parts) or "auth.json" not in fns:
+            continue
+        fp = os.path.join(dp, "auth.json")
+        if hermes_auth_path(fp) and hermes_auth_metadata_only(fp):
+            out.append(os.path.relpath(fp, base).replace(os.sep, "/"))
+    return sorted(out)
+
+
 def vault_secret_name(name, top=False, in_secret_dir=False, path=None):
     """PATH (optional): the file itself; a .npmrc / .pypirc then counts only when its content holds a credential."""
     if any(fnmatch.fnmatchcase(name, g) for g in VAULT_NOT):
         return False
     if path is not None and not in_secret_dir and name in CRED_CONFIG_NAMES and not credential_config_has_auth(path):
+        return False
+    if path is not None and not in_secret_dir and name == "auth.json" and hermes_auth_path(path) \
+            and hermes_auth_metadata_only(path):
         return False
     return in_secret_dir or any(fnmatch.fnmatchcase(name, g) for g in VAULT_FILES + (VAULT_TOP if top else ()))
 
@@ -11903,8 +12095,10 @@ def _file_sig(p):
 
 def _revault_copy(src, tmp, mode=0o600):
     """Copy the bytes of SRC (never through a link) into the NEW file TMP (mode MODE) and fsync it."""
-    fi = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW)
+    fi = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
+        if not stat.S_ISREG(os.fstat(fi).st_mode):
+            raise OSError(f"{src} is not a plain file")
         fo = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
         try:
             while True:
@@ -12137,10 +12331,10 @@ def revault(base, name=None, dry=False):
         if in_dir(dst, base) or not dst.is_absolute():
             log.append(f"skipped {rel}: its vault path {dst} is not outside the base")
             continue
-        if quarantine and not isdir:                      # the vault is readable by agents: quarantine, never write in
-            if time.time() - st.st_mtime < VAULT_NEW_AGE:
-                continue                                  # still being written: the next pass
+        if quarantine:                                    # the vault is readable by agents: quarantine, never write in
             try:
+                if time.time() - (_tree_newest(p) if isdir else st.st_mtime) < VAULT_NEW_AGE:
+                    continue                              # still being written: the next pass
                 log.append(vault_quarantine_one(base, p, vault_root(base), dry))
             except (SystemExit, OSError) as x:
                 log.append(f"skipped {rel}: {x} (tried again on the next run)")
@@ -12157,9 +12351,6 @@ def revault(base, name=None, dry=False):
             log.append(f"skipped {rel}: it changed during the copy (tried again on the next run)")
             continue
         log.append(f"re-vaulted: {rel}{'/' if isdir else ''} -> {dst} (the tool had replaced its link)")
-        if quarantine and isdir:
-            log.append(f"WARN re-vaulted folder {rel} into a vault readable by agents: move its secrets to your "
-                       "real vault")
         e["revaulted"] = today()
         changed = True
     if changed:
@@ -12260,8 +12451,58 @@ def vault_quarantine_on(base):
     return reg_load(base, ENGINES_REG).get("vault_readable_by_agents") is True
 
 
+def _tree_files(d):
+    """[(relative path, absolute path)] of every file below the real folder D, sorted. Raises OSError when D holds a
+    link (to a file or a folder) or anything that is not a plain file or folder: it is never followed or moved."""
+    out = []
+    for dp, dns, fns in os.walk(d, followlinks=False):
+        for n in dns + fns:
+            m = os.lstat(os.path.join(dp, n)).st_mode
+            if not (stat.S_ISREG(m) or stat.S_ISDIR(m)):
+                raise OSError(f"{os.path.join(dp, n)} is a link or not a plain file")
+        out += [(os.path.relpath(os.path.join(dp, n), d), os.path.join(dp, n)) for n in fns]
+    return sorted(out)
+
+
+def _tree_newest(d):
+    """The newest mtime of the folder D and everything below it (links are looked at, never followed)."""
+    new = os.lstat(d).st_mtime
+    for dp, dns, fns in os.walk(d, followlinks=False):
+        for n in dns + fns:
+            try:
+                new = max(new, os.lstat(os.path.join(dp, n)).st_mtime)
+            except OSError:
+                pass
+    return new
+
+
+def _safe_sha(p):
+    """sha256 of the plain file P; never follows a link, never blocks on a pipe (OSError for anything else)."""
+    fd = os.open(str(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{p} is not a plain file")
+        h = hashlib.sha256()
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                return h.hexdigest()
+            h.update(b)
+    finally:
+        os.close(fd)
+
+
+def _tree_sha(d):
+    """One hash for the names and bytes of every file below the folder D (raises OSError like _tree_files)."""
+    h = hashlib.sha256()
+    for r, fp in _tree_files(d):
+        h.update(r.encode() + b"\0" + _safe_sha(fp).encode() + b"\0")
+    return h.hexdigest()
+
+
 def vault_quarantine_dup(root, rel, p):
-    """An uncleared quarantined copy of REL with the same bytes as P is already there: its path, else None."""
+    """An uncleared quarantined copy of REL with the same bytes as P (a file, or a folder with the same files) is
+    already there: its path, else None."""
     qd = root / VAULT_QUARANTINE
     if not qd.is_dir() or qd.is_symlink():
         return None
@@ -12272,25 +12513,97 @@ def vault_quarantine_dup(root, rel, p):
                 continue
             q = pathlib.Path(dp) / f[:-len(".quarantine.json")]
             try:
-                if json.loads(read(pathlib.Path(dp) / f) or "{}").get("from") != rel or not q.is_file() \
-                        or q.is_symlink() or os.path.lexists(str(q) + ".cleared"):
+                if json.loads(read(pathlib.Path(dp) / f) or "{}").get("from") != rel or q.is_symlink() \
+                        or not (q.is_dir() if p.is_dir() else q.is_file()) or os.path.lexists(str(q) + ".cleared"):
                     continue
-                sha = sha or _file_sha(p)
-                if _file_sha(q) == sha:
+                sha = sha or (_tree_sha(p) if p.is_dir() else _file_sha(p))
+                if (_tree_sha(q) if p.is_dir() else _file_sha(q)) == sha:
                     return q
             except (OSError, ValueError):
                 continue
     return None
 
 
+def _fsync_tree(d):
+    """fsync every file and folder below D (and D itself), bottom-up; links are skipped."""
+    for dp, dns, fns in os.walk(d, topdown=False):
+        for n in fns:
+            fp = os.path.join(dp, n)
+            if stat.S_ISREG(os.lstat(fp).st_mode):
+                fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        _fsync_dir(dp)
+
+
+def _quarantine_dir(p, dst):
+    """Move the folder P to the new name DST (claimed with mkdir, never over anything). First P is taken out of the
+    tool's way with ONE atomic rename (so nothing can be written into a folder that is about to be deleted): straight
+    into DST on the same filesystem; across filesystems to a staging name next to P, then copied, checked and
+    fsynced, then removed. A failure puts P back. Nothing is followed as a link."""
+    os.mkdir(dst, 0o700)                                   # FileExistsError: the name is taken, caller tries the next
+    stage = None
+    try:
+        try:
+            os.rename(p, dst)                              # replaces the empty folder we just made
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            stage = p.with_name(f".{p.name}.quarantining-{os.getpid()}")
+            os.rename(p, stage)
+            tmp = dst.with_name(f".{dst.name}.quarantine-tmp")
+            try:
+                before = _tree_sha(stage)                  # OSError: a link or special file appeared: put it back
+                shutil.copytree(stage, tmp, symlinks=True, copy_function=lambda a, b: _revault_copy(a, b, 0o600))
+                for dp, dns, fns in os.walk(tmp):
+                    os.chmod(dp, 0o700)
+                if _tree_sha(tmp) != before:
+                    raise OSError(f"{p} changed during the copy")
+                _fsync_tree(tmp)
+                os.rename(tmp, dst)
+                _fsync_dir(dst.parent)
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+    except BaseException:
+        if stage and os.path.lexists(stage) and not os.path.lexists(p):
+            os.rename(stage, p)                            # back where it was: the next run tries again
+        try:
+            os.rmdir(dst)
+        except OSError:
+            pass
+        raise
+    for dp, dns, fns in os.walk(dst):                      # the owner only, like a quarantined file
+        os.chmod(dp, 0o700)
+        for n in fns:
+            fp = os.path.join(dp, n)
+            if stat.S_ISREG(os.lstat(fp).st_mode):
+                os.chmod(fp, 0o600)
+    if stage:
+        try:
+            shutil.rmtree(stage)
+        except OSError as e:
+            raise OSError(f"{p} was copied to the quarantine but its old copy {stage} could not be fully removed "
+                          f"({e.strerror or e}); remove it by hand") from e
+
+
 def vault_quarantine_one(base, p, root, dry=False):
-    """Move the real file P (in the base) to ROOT/.quarantine/<UTC date>/<path below the base>, never over a file
+    """Move the real file P (or real folder: copied whole, then removed; it must hold no link and no special file)
+    (in the base) to ROOT/.quarantine/<UTC date>/<path below the base>, never over a file
     there (the name is claimed atomically: name, name.1, name.2, ...), mode 0600, with a record file beside it
     (paths and time only). Refuses (OSError) when a folder on the way is a link or leaves the vault. No link is
     left, no registry entry is written. Returns the log line (paths only, never contents)."""
     base = pathlib.Path(base).resolve()
     rel = p.relative_to(base).as_posix()
     now = dt.datetime.now(dt.timezone.utc)
+    m = os.lstat(p).st_mode                                # never a link: it would be followed below
+    if not (stat.S_ISREG(m) or stat.S_ISDIR(m)):
+        raise OSError(f"{p} is not a plain file or folder now")
+    isdir = stat.S_ISDIR(m)
+    if isdir:
+        _tree_sha(p)                              # OSError: a link or a special file inside: skip, retry
     same = vault_quarantine_dup(root, rel, p)
     if same:
         return f"already quarantined: {rel} (same content as {same}; left in place)"
@@ -12312,27 +12625,30 @@ def vault_quarantine_one(base, p, root, dry=False):
     while True:
         dst = parent / (p.name if n == 0 else f"{p.name}.{n}")
         rec = pathlib.Path(str(dst) + ".quarantine.json")
-        if os.path.lexists(dst) or os.path.lexists(rec):
+        if os.path.lexists(dst) or os.path.lexists(rec) or os.path.lexists(str(dst) + ".cleared"):
             n += 1
             continue
         if dry:
             return f"would quarantine: {rel} -> {dst}"
         try:
-            try:
-                os.link(p, dst)                                # claims the name: fails when it exists
-                os.chmod(dst, 0o600)
-            except FileExistsError:
-                raise
-            except OSError:                                    # other filesystem / no hard links: copy
-                _revault_copy(p, dst, 0o600)                   # O_EXCL: never over a file
-            os.unlink(p)
+            if isdir:
+                _quarantine_dir(p, dst)
+            else:
+                try:
+                    os.link(p, dst, follow_symlinks=False)     # claims the name: fails when it exists
+                    os.chmod(dst, 0o600)
+                except FileExistsError:
+                    raise
+                except OSError:                                # other filesystem / no hard links: copy
+                    _revault_copy(p, dst, 0o600)               # O_EXCL: never over a file
+                os.unlink(p)
         except FileExistsError:
             n += 1
             continue
         break
     _fsync_dir(parent)
-    out = (f"ALERT quarantined: {rel} -> {dst} (the vault is readable by agents: move it to your real vault and "
-           "rotate it; check git history, e.g. gitleaks)")
+    out = (f"ALERT quarantined: {rel}{'/' if isdir else ''} -> {dst} (the vault is readable by agents: move it to your "
+           "real vault and rotate it; check git history, e.g. gitleaks)")
     try:
         fd = os.open(str(rec), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -12396,6 +12712,8 @@ def vault_rows(base):
         if e.get("fake") and rel not in seen and os.path.lexists(q) and not q.is_symlink() and not is_gate_fake(q):
             rows.append(("ERROR", f"REAL value at fake=true path {rel}: a login wrote over the gate fake; "
                                   "move it out and rotate"))
+    for spared in hermes_auth_spared(base):
+        rows.append(("INFO", f"auth.json kept in place: Hermes credential-pool metadata only, no secret value: {spared}"))
     for top, p in found:
         rel = p.relative_to(base).as_posix()
         parts = rel.split("/")
@@ -12454,7 +12772,16 @@ def vault_rows(base):
                 if f.endswith((".quarantine.json", ".cleared")):
                     continue
                 fp = os.path.join(dp, f)
-                if os.path.lexists(fp + ".cleared") or not os.path.isfile(fp):
+                if not os.path.isfile(fp):
+                    continue
+                unit = fp                                 # the file, or the quarantined folder it sits in
+                for up in pathlib.Path(fp).parents:
+                    if up == qd or qd not in up.parents:
+                        break
+                    if os.path.lexists(str(up) + ".quarantine.json"):
+                        unit = str(up)
+                        break
+                if os.path.lexists(unit + ".cleared"):
                     continue
                 if shown >= 1000:
                     more += 1
@@ -12462,12 +12789,12 @@ def vault_rows(base):
                 shown += 1
                 src = os.path.relpath(fp, qd).split(os.sep, 1)[-1]
                 try:
-                    src = json.loads(read(pathlib.Path(fp + ".quarantine.json")) or "{}").get("from") or src
+                    src = json.loads(read(pathlib.Path(unit + ".quarantine.json")) or "{}").get("from") or src
                 except ValueError:
                     pass
                 rows.append(("ERROR", f"secret file quarantined: {fp} (from {src}): the vault is readable by agents, "
                                       "so move it to your real vault and rotate it; check git history (gitleaks); "
-                                      f"then create {fp}.cleared or remove the entry"))
+                                      f"then create {unit}.cleared or remove the entry"))
         if more:
             rows.append(("ERROR", f"... and {more} more quarantined secret file(s) in {qd}"))
     except (SystemExit, OSError):
