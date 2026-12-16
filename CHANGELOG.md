@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.5.0 (2026-12-16)
+- Vendors Skeleton Base 1.9.2 (fa7267b): a Hermes `auth.json` that holds only credential-pool metadata (no token) is no longer treated as a secret file (doctor lists it as kept in place); `init` and updates replace the kit files in one step, so a reader or a crash never sees a half-written file; with `"vault_readable_by_agents": true` a vaulted folder that a tool replaced is quarantined like a file. Vendors Frugal-Bridge 2.69 (0c42853): an existing skill copy reached through a link (a linked SKILL.md, or a linked skills folder inside the tool's own folder) is never written through, while a linked skills folder still gets new skills and Frugal's own unchanged copies there stay updated; install keeps a skill copy you changed; uninstall keeps a linked SKILL.md and, behind a link, removes only files Frugal wrote.
+
 ## v1.4.0 (2026-12-15)
 - Vendors Skeleton Base 1.9.0 (a49f7ed): a `.npmrc` or `.pypirc` file counts as a secret file only when its content holds a credential, so a plugin file that only names a registry is no longer reported or vaulted. New opt-in `"vault_readable_by_agents": true` in `engines.json`: watch quarantines a real secret file instead of vaulting it, and doctor reports it until it is cleared. Frugal-Bridge unchanged.
 
