@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -50,6 +51,9 @@ SKIP = {"__pycache__", ".git"}
 BASE_START = "<!-- base-folder:start"
 FRUGAL_START_RE = re.compile(r"<!-- frugal-bridge:start[^>]*-->")
 PATH_RE = re.compile(r"<!-- base-folder:start[^>]*-->.*?^Path: *(.+?) *$", re.S | re.M)
+FRUGAL_MARK = ".frugal-bridge-home"        # Frugal-Bridge 2.70+: marks its folder while it keeps files there
+FRUGAL_MARK_TEXTS = (b"Frugal-Bridge's own folder: do not put other things in the root of it; uninstall keeps this file.\n",)
+# keep every text a vendored Frugal ever wrote: a marker from an older release must still be recognised
 BACKUPS_DIR = "skeleton-base-backups"     # under HOME, outside the base
 # files in the base the products own (their removal or rewrite is expected); anything else that a product removed
 # is put back from the backup archive. Unmodified kit files are recognised by their bytes.
@@ -286,6 +290,36 @@ def lock_summary(root=ROOT):
         if rel:
             out[n]["release"] = rel
     return out
+
+
+def drop_frugal_mark(fh, created_dirs):
+    """Frugal-Bridge 2.70+ keeps <its folder>/.frugal-bridge-home while it keeps files there (its backups). After the
+    undo moved those backups away, the marker goes when ALL hold: fh is the default ~/.frugal-bridge; this install
+    made that folder (created_dirs); fh is a real folder; the marker is a plain file (not followed) with Frugal's own
+    text; beside it there is nothing, or only an empty real folder `backup`. Then plain unlink; prune removes the
+    empty folders. Returns a line to say, or None."""
+    fh = Path(fh)
+    if os.path.abspath(fh) != os.path.abspath(home() / ".frugal-bridge") or str(fh) not in set(created_dirs):
+        return None
+    mk = fh / FRUGAL_MARK
+    try:
+        if fh.is_symlink() or not fh.is_dir():
+            return None
+        names = set(os.listdir(fh))
+        bk = fh / "backup"
+        if FRUGAL_MARK not in names or names - {FRUGAL_MARK, "backup"} \
+                or ("backup" in names and (bk.is_symlink() or not bk.is_dir() or os.listdir(bk))):
+            return None
+        if not stat.S_ISREG(os.lstat(mk).st_mode):
+            return None
+        fd = os.open(mk, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f_:
+            if f_.read(4096) not in FRUGAL_MARK_TEXTS:
+                return None
+        os.unlink(mk)
+        return f"- removed {mk} (Frugal-Bridge's marker; nothing else of it was left there)"
+    except OSError as ex:
+        return f"- kept {mk}: could not check or remove it ({ex.strerror or ex})"
 
 
 # ------------------------------------------------------------------ snapshots (created folders, backups)
@@ -2303,6 +2337,10 @@ class Mothership:
                         shutil.rmtree(b) if os.path.isdir(b) else os.remove(b)
                     self.say(f"- moved {len(made)} backup folder(s) the products made during these runs into {arc} "
                              "(mode 600; --keep-backups leaves them in place)")
+        if not keep_backups:             # the backups left: Frugal's marker may be the last thing in its folder
+            n_ = drop_frugal_mark(Path(st.get("frugal_home") or frugal_home()), st.get("created_dirs") or [])
+            if n_:
+                self.say(n_)
         mh = Path(st.get("data") or mothership_home())
         if payload.is_dir():
             shutil.rmtree(payload)       # also when running from it: Python already read this file

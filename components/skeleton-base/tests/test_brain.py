@@ -2305,7 +2305,8 @@ class FrugalGlobalTests(Base):
     def setUp(self):
         super().setUp()
         self.home = self.tmp / "home"
-        self.fh = self.tmp / "elsewhere" / ".frugal-bridge"   # FRUGAL_HOME on purpose (not ~/.frugal-bridge); the
+        # inside HOME: Frugal-Bridge 2.70+ refuses a FRUGAL_HOME outside HOME (without --allow-frugal-home-outside-home)
+        self.fh = self.tmp / "home" / "elsewhere" / ".frugal-bridge"   # still not the default ~/.frugal-bridge; the
         # folder keeps the default name: Frugal finds its own hook entries by the ".frugal-bridge/" path part
         ign = shutil.ignore_patterns("__pycache__", "*.pyc")
         for part in ("kit", "adapter"):
@@ -2360,8 +2361,9 @@ class FrugalGlobalTests(Base):
         """Both kits uninstalled: every file that was there is byte-identical, nothing names the base. Frugal-Bridge
         may leave its own empty shells behind (empty skills/plugins folders, an emptied settings or rules file it
         shared with the base): allowed only when empty."""
-        h = {k: v for k, v in tree(self.home, skip=()).items() if not k.startswith("frugal-bridge")}
-        h0 = {k: v for k, v in home0.items() if not k.startswith("frugal-bridge")}
+        own = ("frugal-bridge", self.fh.parent.relative_to(self.home).as_posix())   # the kit copy; FRUGAL_HOME's
+        h = {k: v for k, v in tree(self.home, skip=()).items() if not k.startswith(own)}  # folder (Frugal's data,
+        h0 = {k: v for k, v in home0.items() if not k.startswith(own)}                   # kept by design)
         for k, v in h0.items():
             self.assertEqual(h.get(k), v, f"~/{k} changed or missing")
         for k in sorted(set(h) - set(h0)):
@@ -2446,7 +2448,9 @@ class FrugalGlobalTests(Base):
         self.assertEqual(self.x(BRAIN, "check", "--root", self.base).returncode, 0)
         # re-runs: byte-identical, in any order
         snap = self.snap()
-        self.assertIn("nothing to change", self.sb("connect").stdout)
+        out = self.sb("connect").stdout          # nothing changes; size notes (WARNING lines) may still be printed
+        self.assertTrue(out.strip() == "nothing to change"
+                        or all(x.startswith("WARNING ") for x in out.strip().splitlines()), out)
         self.assertEqual(snap, self.snap())
         self.frugal_install()
         self.assertEqual(snap, self.snap())

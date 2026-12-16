@@ -318,7 +318,7 @@ class InstallTests(Base):
         self.assertTrue(extra)
         for p in extra:
             self.assertTrue(p.startswith((".frugal-bridge", "skeleton-base-home")), p)
-            self.assertTrue(re.search(r"(^\.frugal-bridge$|^\.frugal-bridge/backup|/\.brain(/backups|$)|"
+            self.assertTrue(re.search(r"(^\.frugal-bridge$|^\.frugal-bridge/backup|^\.frugal-bridge/\.frugal-bridge-home$|/\.brain(/backups|$)|"
                                       r"/\.frugal-bridge(/backup|$)|^skeleton-base-home$)", p), p)
         for rel, h in t0.items():
             self.assertEqual(tree(self.home).get(rel), h, rel)
@@ -2480,6 +2480,132 @@ class BootCheckTests(Base):
         self.ms("--yes")
         out = self.ms("boot-check")
         self.assertIn("failed user units: systemctl --user is not reachable", out)
+
+
+class FrugalMarkTests(Base):
+    """Frugal-Bridge 2.70+ keeps ~/.frugal-bridge/.frugal-bridge-home while it keeps files there. The undo moves
+    Frugal's backups away after Frugal's own uninstall; the marker, then alone, goes with the empty folder."""
+    PLAT = {"MOTHERSHIP_PLATFORM": "darwin"}      # no systemd: only the install and the undo
+
+    def mark(self, fh=None):
+        return (fh or self.home / ".frugal-bridge") / ".frugal-bridge-home"
+
+    def test_undo_gives_the_home_back_byte_equal(self):
+        t0 = tree(self.home)
+        self.ms("--yes", **self.PLAT)
+        self.assertTrue(self.mark().is_file())
+        self.ms("uninstall", **self.PLAT)
+        self.assertEqual(tree(self.home), t0)
+        self.assertFalse((self.home / ".frugal-bridge").exists())
+
+    def test_keep_backups_keeps_the_marker(self):
+        self.ms("--yes", **self.PLAT)
+        self.ms("uninstall", "--keep-backups", **self.PLAT)
+        self.assertTrue(any((self.home / ".frugal-bridge" / "backup").iterdir()))   # Frugal's backups stayed
+        self.assertTrue(self.mark().is_file())                       # so the marker still vouches for them
+
+    def test_a_file_left_in_backup_keeps_the_marker(self):
+        self.ms("--yes", **self.PLAT)
+        mine = self.home / ".frugal-bridge" / "backup" / "my-note.txt"
+        mine.parent.mkdir(exist_ok=True)
+        mine.write_text("mine\n")
+        self.ms("uninstall", **self.PLAT)
+        self.assertEqual(mine.read_text(), "mine\n")                    # not a backup of these runs: left alone
+        self.assertTrue(self.mark().is_file())                          # so the marker still vouches for it
+
+    def test_frugal_home_elsewhere_is_never_touched(self):
+        fh = self.home / "elsewhere" / "frugal"
+        self.extra_env["FRUGAL_HOME"] = str(fh)
+        self.ms("--yes", **self.PLAT)
+        self.assertTrue(self.mark(fh).is_file())
+        before = self.mark(fh).read_bytes()
+        self.ms("uninstall", **self.PLAT)
+        self.assertEqual(self.mark(fh).read_bytes(), before)
+
+    def test_marker_there_before_the_install_is_kept(self):
+        fb = self.home / ".frugal-bridge"
+        fb.mkdir()
+        self.mark().write_bytes(install_mod().FRUGAL_MARK_TEXTS[0])  # left by an earlier Frugal of the user's own
+        t0 = tree(self.home)
+        self.ms("--yes", **self.PLAT)
+        self.ms("uninstall", **self.PLAT)
+        self.assertEqual(tree(self.home), t0)                         # not ours to remove: the home is as before
+
+    def test_frugal_home_set_to_the_default_folder(self):
+        t0 = tree(self.home)
+        self.extra_env["FRUGAL_HOME"] = str(self.home / ".frugal-bridge")
+        self.ms("--yes", **self.PLAT)
+        self.ms("uninstall", **self.PLAT)
+        self.assertEqual(tree(self.home), t0)
+
+    # drop_frugal_mark itself, on folders built by hand (each case differs from the removable one in one way only)
+    def built(self, backup=None, text=None, link=False, extra=False):
+        fb = self.home / ".frugal-bridge"
+        fb.mkdir()
+        txt = install_mod().FRUGAL_MARK_TEXTS[0] if text is None else text
+        if link:
+            (self.tmp / "target.txt").write_bytes(txt)
+            self.mark().symlink_to(self.tmp / "target.txt")
+        else:
+            self.mark().write_bytes(txt)
+        if backup is not None:
+            (fb / "backup").mkdir()
+            if backup:
+                (fb / "backup" / "f.txt").write_text("x\n")
+        if extra:
+            (fb / "USER.md").write_text("mine\n")
+        return fb
+
+    def drop(self, fh, created=None):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            return install_mod().drop_frugal_mark(fh, [str(fh)] if created is None else created)
+
+    def test_unit_removes_only_the_plain_known_marker_alone(self):
+        fb = self.built()
+        self.assertIn("removed", self.drop(fb))
+        self.assertEqual(os.listdir(fb), [])
+
+    def test_unit_empty_backup_folder_beside_it_is_allowed(self):
+        fb = self.built(backup=False)
+        self.assertIn("removed", self.drop(fb))
+        self.assertEqual(os.listdir(fb), ["backup"])                  # prune removes the empty folders later
+
+    def test_unit_keeps_the_marker(self):
+        cases = {"backup holds a file": dict(backup=True), "another file beside it": dict(extra=True),
+                 "other text": dict(text=b"someone else's note\n"), "a link": dict(link=True)}
+        for why, kw in cases.items():
+            with self.subTest(why):
+                fb = self.built(**kw)
+                before = tree(self.home)
+                self.assertIsNone(self.drop(fb))
+                self.assertEqual(tree(self.home), before)
+                if kw.get("link"):
+                    self.assertEqual((self.tmp / "target.txt").read_bytes(), install_mod().FRUGAL_MARK_TEXTS[0])
+                shutil.rmtree(fb)
+
+    def test_unit_not_made_by_this_install_or_not_the_default_folder(self):
+        fb = self.built()
+        self.assertIsNone(self.drop(fb, created=[]))                  # the folder was there before the install
+        other = self.home / "elsewhere"
+        other.mkdir()
+        (other / ".frugal-bridge-home").write_bytes(install_mod().FRUGAL_MARK_TEXTS[0])
+        self.assertIsNone(self.drop(other))                           # a FRUGAL_HOME set elsewhere
+        self.assertTrue(self.mark().is_file() and (other / ".frugal-bridge-home").is_file())
+
+    def test_known_text_matches_the_vendored_frugal(self):
+        src = (REPO / "components" / "frugal-bridge" / "kit" / "setup.py").read_text()
+        m = re.search(r'write\(os\.path\.join\(self\.d, HOME_MARK\), "([^"]*)\\n"\)', src)
+        self.assertIsNotNone(m, "the vendored Frugal-Bridge writes its marker another way: update FRUGAL_MARK_TEXTS")
+        self.assertIn((m.group(1) + "\n").encode(), install_mod().FRUGAL_MARK_TEXTS)
+
+
+def install_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ms_install", REPO / "install.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class PublicTests(unittest.TestCase):

@@ -203,7 +203,8 @@ Removing The Mothership (or Skeleton Base) never deletes anything of yours.
   byte for byte), The Mothership puts it back from the backup archive and says so.
 - **Backup copies the products made** while installing and uninstalling are moved into
   `~/skeleton-base-backups/NAME-product-backups-TIME.tar.gz` (mode 600), not deleted (`--keep-backups` leaves
-  them where they are).
+  them where they are, and with them Frugal-Bridge's `~/.frugal-bridge/.frugal-bridge-home` marker, which tells a
+  later Frugal-Bridge install that the folder is its own).
 - **Afterwards it prints what was kept and where** (per folder, with the git history), and that the folder is
   plain Markdown: any AI tool can open it as it is, and `install.py --base DIR` (or Skeleton Base's
   `brain.py init DIR`) adopts it again without overwriting or duplicating anything.
